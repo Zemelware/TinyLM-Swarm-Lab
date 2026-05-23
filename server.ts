@@ -171,24 +171,23 @@ app.post("/api/swarm/start", async (req, res) => {
 
       addOrchestratorLog(`Starting ${queueIds.length} worker experiments.`);
 
-      // Execute all specialist agent training experiments concurrently in parallel
-      await Promise.all(
-        queueIds.map(async (id) => {
-          if (run.status !== "running") return;
-          const currentExp = run.experiments[id];
-          addOrchestratorLog(`Starting worker ${currentExp?.agentName || id}.`);
-          try {
-            await executeExperiment(id, datasetObj, requestedMode);
-          } catch (err: any) {
-            if (currentExp) {
-              currentExp.status = "failed";
-              currentExp.error = err.message;
-              currentExp.latestLog = err.message;
-            }
-            addOrchestratorLog(`Execution failed for ${currentExp?.agentName || id}: ${err.message}`);
+      const runWorker = async (id: string) => {
+        if (run.status !== "running") return;
+        const currentExp = run.experiments[id];
+        addOrchestratorLog(`Starting worker ${currentExp?.agentName || id}.`);
+        try {
+          await executeExperiment(id, datasetObj, requestedMode);
+        } catch (err: any) {
+          if (currentExp) {
+            currentExp.status = "failed";
+            currentExp.error = err.message;
+            currentExp.latestLog = err.message;
           }
-        })
-      );
+          addOrchestratorLog(`Execution failed for ${currentExp?.agentName || id}: ${err.message}`);
+        }
+      };
+
+      await Promise.all(queueIds.map(runWorker));
 
       // Automatically complete study once all queue items are evaluated
       run.status = "completed";

@@ -76,8 +76,11 @@ function extractJsonObject(text: string): any {
 
 function buildRemoteExperimentScript(request: ManagedExperimentRequest): string {
   const datasetJson = JSON.stringify(request.datasetText);
-  const configJson = JSON.stringify(request.config, null, 2);
-  const hypothesisJson = JSON.stringify(request.hypothesis);
+  const configJson = JSON.stringify(request.config);
+  const shortHypothesis = request.hypothesis.length > 220
+    ? `${request.hypothesis.slice(0, 217)}...`
+    : request.hypothesis;
+  const hypothesisJson = JSON.stringify(shortHypothesis);
   const experimentIdJson = JSON.stringify(request.experimentId);
 
   return `import json
@@ -179,10 +182,11 @@ model_card = "\\n".join([
     f"- Runtime: {metrics['runtimeMs']} ms",
     f"- Validation loss: {metrics['valLoss']}"
 ])
+rounded_weights = [[round(value, 6) for value in row] for row in weights]
 checkpoint = {
     "vocab": vocab,
     "charToIndex": char_to_index,
-    "weights": weights
+    "weights": rounded_weights
 }
 logs.append("Training code executed; artifact bundle emitted from remote sandbox.")
 print(json.dumps({
@@ -192,7 +196,7 @@ print(json.dumps({
     "trainLog": "\\n".join(logs),
     "modelCard": model_card,
     "checkpoint": checkpoint
-}, indent=2))
+}, separators=(",", ":")))
 `;
 }
 
@@ -266,9 +270,7 @@ export async function executeManagedAgentExperiment(request: ManagedExperimentRe
   const ai = getAiClient();
   const abortController = new AbortController();
   const script = buildRemoteExperimentScript(request);
-  const input = `Use code execution in your remote sandbox to run the following Python program exactly.
-Do not solve this by reasoning or by inventing metrics.
-After the program runs, return only its stdout as a markdown json block.
+  const input = `Run this exact Python program with code execution. Return only stdout in a json code block. Do not explain.
 
 \`\`\`python
 ${script}
