@@ -56,18 +56,6 @@ Important Managed Agent note:
 - `background=true` is not currently accepted for `antigravity-preview-05-2026`.
 - The app therefore keeps remote tasks compact and falls back locally when the remote call fails.
 
-## Demo Script
-
-1. Go to `Setup`.
-2. Keep execution mode as `Managed Agent if available`, or switch to `Local fallback` for an offline demo.
-3. Choose a dataset and agent count.
-4. Click `Start run`.
-5. Watch worker cards move from queued to running to completed.
-6. Open an agent detail panel and inspect artifact paths.
-7. Confirm files exist under `runs/<runId>/<experimentId>/`.
-8. Use `Playbench` to sample from completed checkpoint artifacts.
-9. Go to `Results` to compare scores or compile a model card if Gemini is configured.
-
 ## Artifact Contract
 
 Each experiment is represented as:
@@ -111,10 +99,3 @@ Workers write:
 - `checkpoint.json`
 - optional `model_card.md`
 
-## Known Limitations
-
-- Run state is in memory; artifacts persist on disk.
-- Managed Agents are a preview API surface and may fail by account, tier, region, connection lifetime, or SDK behavior.
-- There is no direct file download endpoint wired for Managed Agent sandbox files yet; the current remote path asks the agent to return a compact artifact bundle after executing code.
-- The local model is a tiny character-level bigram trainer, not a full transformer.
-- The Model Efficiency Map compares experiments from the current run only.
