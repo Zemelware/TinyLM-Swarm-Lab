@@ -2,6 +2,77 @@
 
 TinyLM Swarm Lab is a local mission-control application for tiny language-model research. The local orchestrator owns state, schedules experiments, persists artifacts, compares results, and renders the worker fleet. Remote Managed Agent execution is treated as an execution mode, not as marketing copy.
 
+## Visual Design
+
+### Scene
+
+An ML researcher at a desk in afternoon natural light, monitoring experiment progress on a laptop. Light theme, calm surfaces, information density when needed but never stacked cards for decoration.
+
+### Register
+
+Product UI. Design serves the task: start runs, watch workers, compare results, inspect artifacts.
+
+### Color strategy
+
+Restrained. Tinted cool neutrals (hue 255) with a single blue accent for selection and focus. Semantic greens, ambers, and reds for status only.
+
+All colors use OKLCH. No pure black or white.
+
+| Token | Role |
+|---|---|
+| `surface` | Page background |
+| `surface-raised` | Panels, cards |
+| `surface-sunken` | Stat cells, inset areas |
+| `border` | Default borders |
+| `ink` / `ink-muted` / `ink-faint` | Text hierarchy |
+| `accent` | Primary actions, selection rings |
+| `success` | Managed Agent, completed, best score |
+| `warning` | Local fallback, notices |
+| `danger` | Failed states |
+| `terminal` | Log output blocks |
+
+### Typography
+
+- **UI**: Inter (400–700)
+- **Data / logs**: JetBrains Mono
+- Fixed rem scale: 11px labels, 13–15px body, 16px section titles
+- Label pattern: uppercase, 0.06em tracking, `label-xs` class
+
+### Layout
+
+- Max content width: 1400px
+- Main + sidebar: `1fr` + 320px on xl+
+- Section spacing: 32px (`space-y-8`)
+- Sticky top header with pill navigation
+- No nested card grids; one panel level per section
+
+### Components
+
+Shared classes in `src/index.css`:
+
+- `panel` / `panel-inset`: raised and sunken surfaces
+- `btn-primary` / `btn-secondary`: actions
+- `input-field`: form controls with accent focus ring
+- `nav-tab` / `nav-tab-active`: header navigation
+- `stat-cell`: dashboard metric tiles (no side-stripe borders)
+- `badge-*`: execution mode and status pills
+- `empty-state`: dashed placeholder
+- `terminal-block`: monospace log output
+
+### Motion
+
+180ms ease-out transitions on hover and focus. Spinner for running states only.
+
+### Bans
+
+- Side-stripe accent borders on cards or metrics
+- Gradient text
+- Dark header + lime accent (removed)
+- Duplicate section headers inside nested panels
+- Hero-metric template (big number + gradient)
+
+---
+
 ## Architecture
 
 ### Local Orchestrator
@@ -81,9 +152,10 @@ type ExperimentArtifact = {
 
 ## UI Structure
 
-The frontend is organized around three views:
-- `Dashboard`: objective, start/stop controls, fleet cards, current best model, experiment tree, Pareto frontier.
-- `Results`: final model card, winning lineage, comparison table.
+The frontend is organized around four views:
+- `Dashboard`: objective, start/stop controls, fleet cards, efficiency map.
+- `Playbench`: prompt inference against completed checkpoints.
+- `Results`: comparison table and compiled model card.
 - `Setup`: objective, dataset, agent count, execution mode, and budget.
 
 Worker detail lives in a side panel:

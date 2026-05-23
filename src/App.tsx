@@ -1,17 +1,19 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  ArrowDownRight,
   Beaker,
   BookOpenCheck,
   CheckCircle2,
+  Circle,
   FileText,
   GitFork,
+  LayoutDashboard,
   Pause,
   Play,
   Settings,
   SlidersHorizontal,
-  TerminalSquare
+  TerminalSquare,
+  Zap
 } from "lucide-react";
 
 import { CENTRAL_CONFIG } from "./config.js";
@@ -22,6 +24,13 @@ import { Playground } from "./components/Playground.js";
 
 type ActiveView = "dashboard" | "playbench" | "results" | "setup";
 
+const NAV_ITEMS: { id: ActiveView; label: string; icon: React.ReactNode }[] = [
+  { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard size={15} /> },
+  { id: "playbench", label: "Playbench", icon: <SlidersHorizontal size={15} /> },
+  { id: "results", label: "Results", icon: <BookOpenCheck size={15} /> },
+  { id: "setup", label: "Setup", icon: <Settings size={15} /> }
+];
+
 function displayMode(node?: ExperimentNode | null) {
   if (!node) return "pending";
   if (node.executionMode === "managed_agent" && node.createdOnManagedAgent) return "Managed Agent";
@@ -29,7 +38,7 @@ function displayMode(node?: ExperimentNode | null) {
 }
 
 function summarizeChangedFromBaseline(best: ExperimentNode | null, baseline: ExperimentNode | null) {
-  if (!best?.metrics || !baseline?.metrics || best.id === baseline.id) return "No completed comparison yet";
+  if (!best?.metrics || !baseline?.metrics || best.id === baseline.id) return "No comparison yet";
   const lossDelta = baseline.metrics.valLoss - best.metrics.valLoss;
   const scoreDelta = best.metrics.weightedScore - baseline.metrics.weightedScore;
   return `${lossDelta >= 0 ? "-" : "+"}${Math.abs(lossDelta).toFixed(3)} loss, ${scoreDelta >= 0 ? "+" : ""}${scoreDelta.toFixed(1)} score`;
@@ -40,6 +49,13 @@ function artifactEntries(node: ExperimentNode | null) {
   return Object.entries(node.artifactManifest || {}).filter(([, value]) => Boolean(value)) as [string, string][];
 }
 
+function runStatusLabel(status?: SwarmRun["status"]) {
+  if (status === "running") return "Running";
+  if (status === "completed") return "Completed";
+  if (status === "failed") return "Failed";
+  return "Idle";
+}
+
 export default function App() {
   const [swarmState, setSwarmState] = useState<SwarmRun | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -48,7 +64,7 @@ export default function App() {
   const [modelCard, setModelCard] = useState("");
   const [isCompilingCard, setIsCompilingCard] = useState(false);
 
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>("local_fallback");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("managed_agent");
   const [numAgents, setNumAgents] = useState(4);
   const [customObjective, setCustomObjective] = useState(
     "Improve short story continuations so they stay coherent after a simple opening phrase."
@@ -106,7 +122,7 @@ export default function App() {
     ? `${managedWorkerCount} Managed Agent${managedWorkerCount === 1 ? "" : "s"}`
     : allFallback
       ? "Local fallback"
-      : "pending";
+      : "Pending";
 
   const startRun = async () => {
     setIsLaunching(true);
@@ -162,330 +178,410 @@ export default function App() {
     }
   };
 
+  const isRunning = swarmState?.status === "running";
+
   return (
-    <div className="min-h-screen bg-[#f4f1ea] text-neutral-950">
-      <header className="border-b border-neutral-900 bg-[#191917] text-stone-100">
-        <div className="mx-auto flex max-w-7xl flex-col gap-4 px-5 py-5 md:flex-row md:items-end md:justify-between">
-          <div>
-            <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.22em] text-lime-300">
-              <Beaker size={15} />
-              Local research orchestrator
+    <div className="min-h-screen bg-surface text-ink">
+      <header className="sticky top-0 z-20 border-b border-border bg-surface-raised/90 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-6 px-6 py-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-accent-soft text-accent">
+              <Beaker size={16} />
             </div>
-            <h1 className="font-serif text-4xl tracking-tight md:text-5xl">TinyLM Swarm Lab</h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-stone-300">
-              A mission-control UI for tiny language-model experiments. Gemini proposes hypotheses; workers execute code and return artifacts.
-            </p>
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-semibold tracking-tight">TinyLM Swarm Lab</h1>
+              <p className="truncate text-xs text-ink-faint">Local research orchestrator</p>
+            </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            {(["dashboard", "playbench", "results", "setup"] as ActiveView[]).map((view) => (
+          <nav className="hidden items-center gap-0.5 rounded-lg bg-surface-sunken p-1 md:flex">
+            {NAV_ITEMS.map(({ id, label, icon }) => (
               <button
-                key={view}
-                onClick={() => setActiveView(view)}
-                className={`rounded-sm border px-4 py-2 text-sm font-semibold capitalize ${
-                  activeView === view
-                    ? "border-lime-300 bg-lime-300 text-neutral-950"
-                    : "border-stone-600 text-stone-300 hover:border-stone-200"
-                }`}
+                key={id}
+                type="button"
+                onClick={() => setActiveView(id)}
+                className={`nav-tab flex items-center gap-1.5 ${activeView === id ? "nav-tab-active" : ""}`}
               >
-                {view === "playbench" ? "Playbench" : view}
+                {icon}
+                {label}
               </button>
             ))}
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <RunStatusPill status={swarmState?.status} />
           </div>
         </div>
+
+        <nav className="flex gap-1 overflow-x-auto border-t border-border px-4 py-2 md:hidden">
+          {NAV_ITEMS.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveView(id)}
+              className={`nav-tab whitespace-nowrap ${activeView === id ? "nav-tab-active" : ""}`}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      <main className="mx-auto grid max-w-7xl gap-5 px-5 py-6 xl:grid-cols-[1fr_360px]">
-        <section className="space-y-5">
-          {activeView === "dashboard" && (
-            <>
-              <section className="rounded-md border border-neutral-900 bg-white p-5 shadow-sm">
-                <div className="grid gap-4 lg:grid-cols-[1.4fr_repeat(4,1fr)]">
-                  <div>
-                    <div className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">Objective</div>
-                    <div className="mt-2 text-lg font-semibold leading-6">{swarmState?.objective || customObjective}</div>
+      <main className="mx-auto max-w-[1400px] px-6 py-8">
+        <div className="grid gap-8 xl:grid-cols-[1fr_320px]">
+          <div className="min-w-0 space-y-8">
+            {activeView === "dashboard" && (
+              <>
+                <section className="panel p-6">
+                  <div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
+                    <div className="min-w-0 flex-1">
+                      <p className="label-xs">Objective</p>
+                      <p className="mt-1.5 text-[0.9375rem] font-medium leading-relaxed text-ink">
+                        {swarmState?.objective || customObjective}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={startRun}
+                        disabled={isLaunching || isRunning}
+                        className="btn-primary"
+                      >
+                        <Play size={15} />
+                        {isLaunching ? "Starting…" : "Start run"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={stopRun}
+                        disabled={!isRunning}
+                        className="btn-secondary"
+                      >
+                        <Pause size={15} />
+                        Stop
+                      </button>
+                    </div>
                   </div>
-                  <Metric label="Workers running" value={`${runningExperiments.filter((exp) => exp.parentId !== null).length}/${workerExperiments.length || numAgents}`} />
-                  <Metric label="Execution" value={executionSummary} tone={managedWorkerCount > 0 ? "green" : allFallback ? "amber" : undefined} />
-                  <Metric label="Current best model" value={bestNode?.agentName || "pending"} />
-                  <Metric label="Changed from baseline" value={summarizeChangedFromBaseline(bestNode, baselineNode)} />
-                </div>
 
-                <div className="mt-5 flex flex-wrap gap-2 border-t border-stone-200 pt-4">
-                  <button
-                    onClick={startRun}
-                    disabled={isLaunching || swarmState?.status === "running"}
-                    className="flex items-center gap-2 rounded-sm bg-neutral-950 px-4 py-2 text-sm font-semibold text-white disabled:bg-stone-300"
-                  >
-                    <Play size={16} />
-                    {isLaunching ? "Starting" : "Start run"}
-                  </button>
-                  <button
-                    onClick={stopRun}
-                    disabled={swarmState?.status !== "running"}
-                    className="flex items-center gap-2 rounded-sm border border-neutral-300 bg-white px-4 py-2 text-sm font-semibold text-neutral-900 disabled:text-stone-400"
-                  >
-                    <Pause size={16} />
-                    Stop scheduling
-                  </button>
+                  <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <StatCell
+                      label="Workers"
+                      value={`${runningExperiments.filter((exp) => exp.parentId !== null).length} / ${workerExperiments.length || numAgents}`}
+                    />
+                    <StatCell
+                      label="Execution"
+                      value={executionSummary}
+                      tone={managedWorkerCount > 0 ? "success" : allFallback ? "warning" : undefined}
+                    />
+                    <StatCell label="Best model" value={bestNode?.agentName || "—"} />
+                    <StatCell label="vs baseline" value={summarizeChangedFromBaseline(bestNode, baselineNode)} />
+                  </div>
+
                   {allFallback && experimentsList.length > 0 && (
-                    <div className="rounded-sm border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-                      This run is using Local fallback workers. No UI state is claiming Managed Agent execution.
+                    <div className="mt-4 rounded-md bg-warning-soft px-4 py-3 text-sm text-ink-muted">
+                      This run is using local fallback workers. No Managed Agent execution is active.
                     </div>
                   )}
-                </div>
-              </section>
-
-              <section className="grid gap-5 2xl:grid-cols-[1fr_1fr]">
-                <div className="rounded-md border border-stone-300 bg-[#fbfaf6] p-4">
-                  <div className="mb-4 flex items-center justify-between gap-3">
-                    <div>
-                      <h2 className="flex items-center gap-2 text-xl font-semibold">
-                        <Activity size={20} />
-                        Active Worker Fleet
-                      </h2>
-                      <p className="mt-1 text-sm text-stone-600">One card per active worker. Baseline stays in the results table for comparison.</p>
-                    </div>
-                  </div>
-                  <FleetView experiments={workerExperiments} selectedId={selectedNodeId} onSelectExperiment={setSelectedNodeId} />
-                </div>
-
-                <section className="rounded-md border border-stone-300 bg-white p-4">
-                  <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
-                    <ArrowDownRight size={18} />
-                    Model Efficiency Map
-                  </h2>
-                  {swarmState ? <FrontierPlot experiments={experimentsList} bestExperimentId={swarmState.bestExperimentId} /> : <Empty label="Waiting for metrics" />}
                 </section>
-              </section>
-            </>
-          )}
 
-          {activeView === "playbench" && (
-            <section className="space-y-5">
-              <div className="rounded-md border border-neutral-900 bg-white p-5">
-                <h2 className="flex items-center gap-2 text-2xl font-semibold">
-                  <SlidersHorizontal size={22} />
-                  Playbench
-                </h2>
-                <p className="mt-1 text-sm text-stone-600">Run a completed checkpoint against a prompt.</p>
-              </div>
-              <Playground completedExperiments={completedExperiments} initialSelectedId={selectedNodeId} />
-            </section>
-          )}
-
-          {activeView === "results" && (
-            <section className="space-y-5">
-              <div className="rounded-md border border-neutral-900 bg-white p-5">
-                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                  <div>
-                    <h2 className="flex items-center gap-2 text-2xl font-semibold">
-                      <BookOpenCheck size={22} />
-                      Results
-                    </h2>
-                    <p className="mt-1 text-sm text-stone-600">Winning lineage, comparison table, and final model card.</p>
+                <section>
+                  <SectionHeader
+                    icon={<Activity size={18} />}
+                    title="Worker fleet"
+                    description="Select a worker to inspect details in the sidebar."
+                  />
+                  <div className="mt-4">
+                    <FleetView
+                      experiments={workerExperiments}
+                      selectedId={selectedNodeId}
+                      onSelectExperiment={setSelectedNodeId}
+                    />
                   </div>
+                </section>
+
+                <section>
+                  <SectionHeader
+                    icon={<Zap size={18} />}
+                    title="Efficiency map"
+                    description="Quality vs model size for completed experiments."
+                  />
+                  <div className="mt-4 panel p-5">
+                    {swarmState ? (
+                      <FrontierPlot experiments={experimentsList} bestExperimentId={swarmState.bestExperimentId} />
+                    ) : (
+                      <EmptyState label="Waiting for metrics" />
+                    )}
+                  </div>
+                </section>
+              </>
+            )}
+
+            {activeView === "playbench" && (
+              <section className="space-y-6">
+                <SectionHeader
+                  icon={<SlidersHorizontal size={18} />}
+                  title="Playbench"
+                  description="Run a completed checkpoint against a custom prompt."
+                />
+                <Playground completedExperiments={completedExperiments} initialSelectedId={selectedNodeId} />
+              </section>
+            )}
+
+            {activeView === "results" && (
+              <section className="space-y-6">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                  <SectionHeader
+                    icon={<BookOpenCheck size={18} />}
+                    title="Results"
+                    description="Comparison table and compiled model card."
+                  />
                   <button
+                    type="button"
                     onClick={compileModelCard}
                     disabled={!swarmState?.bestExperimentId || isCompilingCard}
-                    className="flex items-center gap-2 rounded-sm bg-neutral-950 px-4 py-2 text-sm font-semibold text-white disabled:bg-stone-300"
+                    className="btn-primary shrink-0"
                   >
-                    <FileText size={16} />
-                    {isCompilingCard ? "Compiling" : "Compile model card"}
+                    <FileText size={15} />
+                    {isCompilingCard ? "Compiling…" : "Compile model card"}
                   </button>
                 </div>
-              </div>
 
-              <ComparisonTable experiments={experimentsList} bestExperimentId={swarmState?.bestExperimentId || null} />
-              {modelCard && (
-                <pre className="max-h-[520px] overflow-auto rounded-md border border-neutral-900 bg-[#191917] p-5 text-sm leading-6 text-stone-100">
-                  {modelCard}
-                </pre>
-              )}
-            </section>
-          )}
+                <ComparisonTable experiments={experimentsList} bestExperimentId={swarmState?.bestExperimentId || null} />
 
-          {activeView === "setup" && (
-            <section className="rounded-md border border-neutral-900 bg-white p-5">
-              <h2 className="mb-5 flex items-center gap-2 text-2xl font-semibold">
-                <Settings size={22} />
-                Setup
-              </h2>
+                {modelCard && (
+                  <pre className="terminal-block max-h-[480px] whitespace-pre-wrap text-[0.8125rem] leading-relaxed">
+                    {modelCard}
+                  </pre>
+                )}
+              </section>
+            )}
 
-              <div className="grid gap-5 lg:grid-cols-2">
-                <label className="lg:col-span-2">
-                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Objective</span>
-                  <textarea
-                    value={customObjective}
-                    onChange={(event) => setCustomObjective(event.target.value)}
-                    rows={4}
-                    className="mt-2 w-full rounded-sm border border-stone-300 bg-stone-50 p-3 text-sm outline-none focus:border-neutral-950"
-                  />
-                </label>
+            {activeView === "setup" && (
+              <section className="panel p-6">
+                <SectionHeader
+                  icon={<Settings size={18} />}
+                  title="Run configuration"
+                  description="Define the objective, dataset, and execution constraints before starting."
+                />
 
-                <label>
-                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Dataset</span>
-                  <select
-                    value={datasetId}
-                    onChange={(event) => setDatasetId(event.target.value)}
-                    className="mt-2 w-full rounded-sm border border-stone-300 bg-stone-50 p-3 text-sm outline-none focus:border-neutral-950"
-                  >
-                    {CENTRAL_CONFIG.datasets.map((dataset) => (
-                      <option key={dataset.id} value={dataset.id}>{dataset.name}</option>
-                    ))}
-                  </select>
-                </label>
+                <div className="mt-8 grid gap-6 lg:grid-cols-2">
+                  <label className="lg:col-span-2">
+                    <span className="label-xs">Objective</span>
+                    <textarea
+                      value={customObjective}
+                      onChange={(event) => setCustomObjective(event.target.value)}
+                      rows={3}
+                      className="input-field mt-2 resize-none"
+                    />
+                  </label>
 
-                <label>
-                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Execution mode</span>
-                  <select
-                    value={executionMode}
-                    onChange={(event) => setExecutionMode(event.target.value as ExecutionMode)}
-                    className="mt-2 w-full rounded-sm border border-stone-300 bg-stone-50 p-3 text-sm outline-none focus:border-neutral-950"
-                  >
-                    <option value="local_fallback">Local fallback</option>
-                    <option value="managed_agent">Managed Agent if available</option>
-                  </select>
-                </label>
-
-                <label>
-                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Agent count</span>
-                  <input
-                    type="range"
-                    min={2}
-                    max={8}
-                    value={numAgents}
-                    onChange={(event) => setNumAgents(Number(event.target.value))}
-                    className="mt-4 w-full accent-neutral-950"
-                  />
-                  <div className="mt-2 text-sm font-semibold">{numAgents} hypothesis workers</div>
-                </label>
-
-                <div className="grid grid-cols-2 gap-3">
                   <label>
-                    <span className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Size budget</span>
-                    <select value={paramBudget} onChange={(event) => setParamBudget(Number(event.target.value))} className="mt-2 w-full rounded-sm border border-stone-300 bg-stone-50 p-3 text-sm">
+                    <span className="label-xs">Dataset</span>
+                    <select
+                      value={datasetId}
+                      onChange={(event) => setDatasetId(event.target.value)}
+                      className="input-field mt-2"
+                    >
+                      {CENTRAL_CONFIG.datasets.map((dataset) => (
+                        <option key={dataset.id} value={dataset.id}>{dataset.name}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="label-xs">Execution mode</span>
+                    <select
+                      value={executionMode}
+                      onChange={(event) => setExecutionMode(event.target.value as ExecutionMode)}
+                      className="input-field mt-2"
+                    >
+                      <option value="managed_agent">Managed Agent if available</option>
+                      <option value="local_fallback">Local fallback</option>
+                    </select>
+                  </label>
+
+                  <label className="lg:col-span-2">
+                    <div className="flex items-center justify-between">
+                      <span className="label-xs">Agent count</span>
+                      <span className="text-sm font-medium text-ink">{numAgents} workers</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={2}
+                      max={8}
+                      value={numAgents}
+                      onChange={(event) => setNumAgents(Number(event.target.value))}
+                      className="mt-3 w-full accent-accent"
+                    />
+                  </label>
+
+                  <label>
+                    <span className="label-xs">Size budget</span>
+                    <select
+                      value={paramBudget}
+                      onChange={(event) => setParamBudget(Number(event.target.value))}
+                      className="input-field mt-2"
+                    >
                       <option value={1000000}>1M params</option>
                       <option value={5000000}>5M params</option>
                       <option value={10000000}>10M params</option>
                     </select>
                   </label>
+
                   <label>
-                    <span className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Time budget</span>
-                    <select value={timeBudget} onChange={(event) => setTimeBudget(Number(event.target.value))} className="mt-2 w-full rounded-sm border border-stone-300 bg-stone-50 p-3 text-sm">
+                    <span className="label-xs">Time budget</span>
+                    <select
+                      value={timeBudget}
+                      onChange={(event) => setTimeBudget(Number(event.target.value))}
+                      className="input-field mt-2"
+                    >
                       <option value={60}>1 minute</option>
                       <option value={180}>3 minutes</option>
                       <option value={300}>5 minutes</option>
                     </select>
                   </label>
                 </div>
+
+                <div className="mt-8 flex justify-end">
+                  <button type="button" onClick={startRun} disabled={isLaunching || isRunning} className="btn-primary">
+                    <Play size={15} />
+                    {isLaunching ? "Starting…" : "Start run"}
+                  </button>
+                </div>
+              </section>
+            )}
+          </div>
+
+          <aside className="space-y-6">
+            <section className="panel p-5">
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-ink">Agent detail</h2>
+                {selectedNode && (
+                  <span className={`badge ${selectedNode.createdOnManagedAgent ? "badge-success" : "badge-warning"}`}>
+                    {displayMode(selectedNode)}
+                  </span>
+                )}
+              </div>
+              {selectedNode ? (
+                <AgentDetail
+                  node={selectedNode}
+                  onBranch={branchSelected}
+                  canBranch={Boolean(selectedNode.metrics && swarmState?.status !== "running")}
+                />
+              ) : (
+                <EmptyState label="Select a worker" />
+              )}
+            </section>
+
+            <section className="panel p-5">
+              <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-ink">
+                <TerminalSquare size={16} className="text-ink-faint" />
+                Orchestrator logs
+              </h2>
+              <div className="max-h-56 space-y-2 overflow-auto">
+                {(swarmState?.orchestratorLogs || []).slice(-10).reverse().map((log, index) => (
+                  <p key={`${log}-${index}`} className="border-b border-border pb-2 text-xs leading-relaxed text-ink-muted last:border-0">
+                    {log.replace(/^\[[^\]]+\]\s*/, "")}
+                  </p>
+                ))}
+                {(!swarmState?.orchestratorLogs || swarmState.orchestratorLogs.length === 0) && (
+                  <EmptyState label="No logs yet" />
+                )}
               </div>
             </section>
-          )}
-        </section>
-
-        <aside className="space-y-5">
-          <section className="rounded-md border border-neutral-900 bg-white p-4 shadow-sm">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="flex items-center gap-2 text-lg font-semibold">
-                <SlidersHorizontal size={18} />
-                Agent Detail
-              </h2>
-              {selectedNode && (
-                <span className="rounded-sm border border-stone-300 bg-stone-50 px-2 py-1 text-xs font-semibold">
-                  {displayMode(selectedNode)}
-                </span>
-              )}
-            </div>
-            {selectedNode ? (
-              <AgentDetail node={selectedNode} onBranch={branchSelected} canBranch={Boolean(selectedNode.metrics && swarmState?.status !== "running")} />
-            ) : (
-              <Empty label="Select a worker" />
-            )}
-          </section>
-
-          <section className="rounded-md border border-stone-300 bg-white p-4">
-            <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
-              <TerminalSquare size={18} />
-              Latest Orchestrator Logs
-            </h2>
-            <div className="max-h-72 space-y-2 overflow-auto text-xs leading-5 text-stone-600">
-              {(swarmState?.orchestratorLogs || []).slice(-12).reverse().map((log, index) => (
-                <div key={`${log}-${index}`} className="border-b border-stone-100 pb-2">{log.replace(/^\[[^\]]+\]\s*/, "")}</div>
-              ))}
-              {(!swarmState?.orchestratorLogs || swarmState.orchestratorLogs.length === 0) && <Empty label="No logs yet" />}
-            </div>
-          </section>
-        </aside>
+          </aside>
+        </div>
       </main>
     </div>
   );
 }
 
-function Metric({ label, value, tone }: { label: string; value: string; tone?: "amber" | "green" }) {
+function RunStatusPill({ status }: { status?: SwarmRun["status"] }) {
+  const isActive = status === "running";
   return (
-    <div className="border-l border-stone-200 pl-4">
-      <div className="text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">{label}</div>
-      <div className={`mt-2 line-clamp-2 text-base font-semibold ${tone === "amber" ? "text-amber-800" : tone === "green" ? "text-emerald-800" : "text-neutral-950"}`}>
-        {value}
-      </div>
+    <div className={`badge ${isActive ? "badge-success" : "badge-neutral"}`}>
+      <Circle size={6} className={isActive ? "fill-success text-success" : "fill-ink-faint text-ink-faint"} />
+      {runStatusLabel(status)}
     </div>
   );
 }
 
-function Empty({ label }: { label: string }) {
-  return <div className="rounded-sm border border-dashed border-stone-300 bg-stone-50 p-6 text-center text-sm text-stone-500">{label}</div>;
+function SectionHeader({ icon, title, description }: { icon: React.ReactNode; title: string; description: string }) {
+  return (
+    <div>
+      <h2 className="flex items-center gap-2 text-base font-semibold text-ink">
+        <span className="text-ink-muted">{icon}</span>
+        {title}
+      </h2>
+      <p className="mt-1 text-sm text-ink-faint">{description}</p>
+    </div>
+  );
+}
+
+function StatCell({ label, value, tone }: { label: string; value: string; tone?: "success" | "warning" }) {
+  return (
+    <div className="stat-cell">
+      <p className="label-xs">{label}</p>
+      <p className={`mt-1 truncate text-sm font-semibold ${
+        tone === "success" ? "text-success" : tone === "warning" ? "text-warning" : "text-ink"
+      }`}>
+        {value}
+      </p>
+    </div>
+  );
+}
+
+function EmptyState({ label }: { label: string }) {
+  return <div className="empty-state">{label}</div>;
 }
 
 function AgentDetail({ node, onBranch, canBranch }: { node: ExperimentNode; onBranch: () => void; canBranch: boolean }) {
   const entries = artifactEntries(node);
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <div>
-        <div className="text-sm font-semibold">{node.agentName}</div>
-        <div className="mt-1 text-xs text-stone-500">{node.role}</div>
+        <p className="font-medium text-ink">{node.agentName}</p>
+        <p className="mt-0.5 text-xs text-ink-faint">{node.role}</p>
       </div>
 
-      <div className="rounded-sm bg-stone-50 p-3 text-sm leading-5 text-neutral-800">{node.hypothesis}</div>
+      <p className="panel-inset p-3 text-sm leading-relaxed text-ink-muted">{node.hypothesis}</p>
 
-      <dl className="grid grid-cols-2 gap-3 text-sm">
+      <dl className="grid grid-cols-2 gap-3">
         <DetailTerm label="Status" value={node.status} />
         <DetailTerm label="Sandbox" value={node.managedAgentStatus} />
-        <DetailTerm label="Score" value={node.metrics?.weightedScore ?? "pending"} />
-        <DetailTerm label="Loss" value={node.metrics?.valLoss ?? "pending"} />
+        <DetailTerm label="Score" value={node.metrics?.weightedScore ?? "—"} />
+        <DetailTerm label="Loss" value={node.metrics?.valLoss ?? "—"} />
       </dl>
 
       {node.managedAgentError && (
-        <div className="rounded-sm border border-amber-300 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+        <div className="rounded-md bg-warning-soft px-3 py-2.5 text-xs leading-relaxed text-ink-muted">
           {node.managedAgentError}
         </div>
       )}
 
       <div>
-        <div className="mb-2 text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Latest log</div>
-        <div className="max-h-40 overflow-auto rounded-sm bg-neutral-950 p-3 font-mono text-xs leading-5 text-lime-200">
-          {(node.logs || []).slice(-10).map((log, index) => <div key={`${log}-${index}`}>{log}</div>)}
-        </div>
-      </div>
-
-      <div>
-        <div className="mb-2 text-xs font-semibold uppercase tracking-[0.18em] text-stone-500">Artifacts</div>
-        <div className="space-y-1">
-          {entries.map(([key, value]) => (
-            <div key={key} className="flex items-center justify-between gap-3 rounded-sm border border-stone-200 px-2 py-1.5 text-xs">
-              <span className="font-semibold">{key.replace("Path", "")}</span>
-              <span className="truncate text-stone-500" title={value}>{value}</span>
-            </div>
+        <p className="label-xs mb-2">Latest log</p>
+        <div className="terminal-block max-h-36">
+          {(node.logs || []).slice(-8).map((log, index) => (
+            <div key={`${log}-${index}`}>{log}</div>
           ))}
-          {entries.length === 0 && <div className="text-sm text-stone-500">No files received yet.</div>}
         </div>
       </div>
 
-      <button
-        onClick={onBranch}
-        disabled={!canBranch}
-        className="flex w-full items-center justify-center gap-2 rounded-sm border border-neutral-300 bg-white px-3 py-2 text-sm font-semibold disabled:text-stone-400"
-      >
+      {entries.length > 0 && (
+        <div>
+          <p className="label-xs mb-2">Artifacts</p>
+          <div className="space-y-1">
+            {entries.map(([key, value]) => (
+              <div key={key} className="flex items-center justify-between gap-2 rounded-md bg-surface-sunken px-2.5 py-1.5 text-xs">
+                <span className="font-medium text-ink-muted">{key.replace("Path", "")}</span>
+                <span className="truncate text-ink-faint" title={value}>{value.split("/").pop()}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <button type="button" onClick={onBranch} disabled={!canBranch} className="btn-secondary w-full justify-center">
         <GitFork size={15} />
         Branch from selected
       </button>
@@ -496,42 +592,51 @@ function AgentDetail({ node, onBranch, canBranch }: { node: ExperimentNode; onBr
 function DetailTerm({ label, value }: { label: string; value: string | number }) {
   return (
     <div>
-      <dt className="text-[11px] font-semibold uppercase tracking-[0.16em] text-stone-500">{label}</dt>
-      <dd className="mt-1 font-semibold text-neutral-950">{value}</dd>
+      <dt className="label-xs">{label}</dt>
+      <dd className="mt-1 text-sm font-medium capitalize text-ink">{value}</dd>
     </div>
   );
 }
 
 function ComparisonTable({ experiments, bestExperimentId }: { experiments: ExperimentNode[]; bestExperimentId: string | null }) {
+  if (experiments.length === 0) {
+    return <EmptyState label="No experiments yet" />;
+  }
+
   return (
-    <div className="overflow-hidden rounded-md border border-stone-300 bg-white">
-      <table className="w-full text-left text-sm">
-        <thead className="bg-stone-100 text-xs uppercase tracking-[0.16em] text-stone-600">
-          <tr>
-            <th className="px-3 py-3">Worker</th>
-            <th className="px-3 py-3">Mode</th>
-            <th className="px-3 py-3">Status</th>
-            <th className="px-3 py-3">Loss</th>
-            <th className="px-3 py-3">Params</th>
-            <th className="px-3 py-3">Score</th>
-          </tr>
-        </thead>
-        <tbody>
-          {experiments.map((exp) => (
-            <tr key={exp.id} className="border-t border-stone-100">
-              <td className="px-3 py-3 font-semibold">
-                {exp.id === bestExperimentId && <CheckCircle2 size={14} className="mr-1 inline text-emerald-700" />}
-                {exp.agentName}
-              </td>
-              <td className="px-3 py-3">{displayMode(exp)}</td>
-              <td className="px-3 py-3 capitalize">{exp.status}</td>
-              <td className="px-3 py-3">{exp.metrics?.valLoss ?? "-"}</td>
-              <td className="px-3 py-3">{exp.metrics?.paramCount ?? "-"}</td>
-              <td className="px-3 py-3">{exp.metrics?.weightedScore ?? "-"}</td>
+    <div className="panel overflow-hidden">
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead>
+            <tr className="border-b border-border bg-surface-sunken">
+              <th className="px-4 py-3 label-xs">Worker</th>
+              <th className="px-4 py-3 label-xs">Mode</th>
+              <th className="px-4 py-3 label-xs">Status</th>
+              <th className="px-4 py-3 label-xs text-right">Loss</th>
+              <th className="px-4 py-3 label-xs text-right">Params</th>
+              <th className="px-4 py-3 label-xs text-right">Score</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {experiments.map((exp) => {
+              const isBest = exp.id === bestExperimentId;
+              return (
+                <tr key={exp.id} className={`border-b border-border last:border-0 ${isBest ? "bg-accent-soft/40" : ""}`}>
+                  <td className="px-4 py-3 font-medium">
+                    {isBest && <CheckCircle2 size={14} className="mr-1.5 inline text-success" />}
+                    {exp.agentName}
+                  </td>
+                  <td className="px-4 py-3 text-ink-muted">{displayMode(exp)}</td>
+                  <td className="px-4 py-3 capitalize text-ink-muted">{exp.status}</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-ink-muted">{exp.metrics?.valLoss ?? "—"}</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-ink-muted">{exp.metrics?.paramCount ?? "—"}</td>
+                  <td className="px-4 py-3 text-right tabular-nums font-medium">{exp.metrics?.weightedScore ?? "—"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
