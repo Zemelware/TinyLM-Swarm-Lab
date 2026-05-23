@@ -1,0 +1,6 @@
+{
+  "name": "TinyLM Swarm Lab",
+  "description": "An AI-powered web dashboard that coordinates a parallel fleet of Gemini Managed Agents running tiny text-model experiment computers to co-discover optimized low-parameter language model recipes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
