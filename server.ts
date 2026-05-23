@@ -9,7 +9,7 @@
  * 2. POST /api/swarm/start: Kickoff a new research run, query Gemini for hypotheses, and schedule executions.
  * 3. POST /api/swarm/branch: Fork an existing successful model node, generate child hypotheses, and train it.
  * 4. POST /api/swarm/generate_model_card: Synthesize results into a publication-ready Hugging Face document.
- * 5. POST /api/swarm/test_eval: Test a finished model checkpoint with simulated next-token completions.
+ * 5. POST /api/swarm/test_eval: Test a finished model checkpoint with next-token completions.
  */
 
 import express from "express";
@@ -27,11 +27,12 @@ import {
   getActiveRun,
   resetSwarmRun,
   createExperimentNode,
-  executeRealExperiment,
-  executeSimulatedExperiment,
+  executeExperiment,
+  stopActiveRun,
   ExperimentNode,
   SwarmRun,
-  addOrchestratorLog
+  addOrchestratorLog,
+  ExecutionMode
 } from "./src/sandbox/orchestrator.js";
 import {
   generateInitialHypotheses,
@@ -58,6 +59,24 @@ function serverLog(endpoint: string, method: string, requestBody: any) {
 const runsPath = path.join(process.cwd(), "runs");
 if (!fs.existsSync(runsPath)) {
   fs.mkdirSync(runsPath);
+}
+
+function loadCheckpoint(checkpointFile: string) {
+  if (!fs.existsSync(checkpointFile)) {
+    return null;
+  }
+
+  const raw = fs.readFileSync(checkpointFile, "utf8");
+  const parsed = JSON.parse(raw);
+  const vocab = parsed?.vocab;
+  const charToIndex = parsed?.charToIndex;
+  const weights = parsed?.weights;
+
+  if (!Array.isArray(vocab) || vocab.length === 0 || !charToIndex || !Array.isArray(weights)) {
+    throw new Error("checkpoint.json exists but does not contain vocab, charToIndex, and weights.");
+  }
+
+  return { vocab, charToIndex, weights };
 }
 
 // API ROUTE 1: Poll active swarm state tree and agent dashboards
@@ -90,21 +109,31 @@ app.post("/api/swarm/start", async (req, res) => {
 
     // 2. Fetch professional agent hypotheses from Gemini 3.5 Flash server-side
     const numAgentsVal = Number(numAgents) || 4;
-    console.log(`[INFO] Querying Gemini Flash for creative bigram network research hypotheses... Count target: ${numAgentsVal}`);
-    addOrchestratorLog(`[ORCHESTRATOR DECISION] Formulating prompt design for server-side Gemini 3.5 Flash Director.`);
+    const requestedMode: ExecutionMode = mode === "managed_agent" ? "managed_agent" : "local_fallback";
+    console.log(`[INFO] Querying Gemini Flash for experiment hypotheses. Count target: ${numAgentsVal}`);
+    addOrchestratorLog(`Generating ${numAgentsVal} experiment hypotheses with Gemini 3.5 Flash.`);
     const configBoundaries = "Boundaries imposed on agents: numLayers (1-4), numHeads (1-8), embedDim (8-64), learningRate (0.001-0.5), batchSize (8-64), epochs (2-6).";
-    addOrchestratorLog(`[PROMPT STRATEGY] ${configBoundaries}`);
-    addOrchestratorLog(`[GPT/GEMINI PROMPT SENT] Target: "${run.objective}". Instruction: Propose exactly ${numAgentsVal} specialists with distinct roles, unique hypotheses, and customized hyperparameter configurations.`);
+    addOrchestratorLog(configBoundaries);
     
     // Call AI
     clearAgentsRegistry();
     const hypothesesList = await generateInitialHypotheses(run.objective, numAgentsVal);
-    addOrchestratorLog(`[ORCHESTRATOR PARSING] Received proposal metadata back from Gemini. Provisioning ${hypothesesList.length} Server-Side Managed Agents...`);
+    addOrchestratorLog(`Received ${hypothesesList.length} experiment briefs from Gemini.`);
 
-    // Provision actual Google GenAI Managed Agents
-    const provisionedFleet = await initializeSpecialistFleet(hypothesesList);
+    const provisionedFleet = requestedMode === "managed_agent"
+      ? await initializeSpecialistFleet(hypothesesList)
+      : hypothesesList.map((hyp: any, idx: number) => ({
+          id: `local-agent-${idx + 1}`,
+          name: hyp.name,
+          role: hyp.role,
+          systemInstruction: "",
+          status: "not_requested" as const,
+          createdOnManagedAgent: false,
+          createdOnCloud: false
+        }));
     provisionedFleet.forEach(agent => {
-      addOrchestratorLog(`[MANAGED AGENT SPOOL] Registered Google Gemini Managed Agent ID: "${agent.id}", Name: "${agent.name}" (${agent.role}). Cloud Status: "${agent.status}"`);
+      const modeLabel = agent.createdOnManagedAgent ? "Managed Agent" : "Local fallback";
+      addOrchestratorLog(`${modeLabel} assigned: ${agent.name} (${agent.role}). Status: ${agent.status}.`);
     });
 
     // 3. Register nodes in the experiments queue
@@ -117,45 +146,46 @@ app.post("/api/swarm/start", async (req, res) => {
         parentId: `exp_${run.id}_baseline`, // Everyone descends from the initial baseline model card
         agentName: hyp.name,
         agentId: mappedAgent?.id,
+        executionMode: mappedAgent?.createdOnManagedAgent ? "managed_agent" : "local_fallback",
+        createdOnManagedAgent: Boolean(mappedAgent?.createdOnManagedAgent),
+        managedAgentStatus: mappedAgent?.status || "not_requested",
+        managedAgentError: (mappedAgent as any)?.errorDetails,
         role: hyp.role,
         hypothesis: hyp.hypothesis,
         datasetId: run.targetDatasetId,
         hyperparameters: hyp.hyperparameters,
         notes: hyp.notes
       });
-      addOrchestratorLog(`[AGENT REGISTERED] Spawned Expert: "${hyp.name}" (${hyp.role}). Hypothesis: "${hyp.hypothesis}"...`);
+      addOrchestratorLog(`Worker registered: ${hyp.name}. Hypothesis: ${hyp.hypothesis}`);
       queueIds.push(id);
     });
 
-    addOrchestratorLog(`[SCHEDULER ACTIVATED] Commissioned sequential training on separate worker process threads. Total queue size: ${queueIds.length + 1} (including baseline).`);
+    addOrchestratorLog(`Scheduler active. Queue size: ${queueIds.length + 1} experiments including baseline.`);
 
     // 4. Kickoff asynchronous background queue executions
     // Train the baseline control benchmark first, then run all specialists concurrently in parallel
     (async () => {
       const baselineId = `exp_${run.id}_baseline`;
-      addOrchestratorLog(`[TASK START] Deploying baseline run benchmark node "${baselineId}" to establish our research controller group...`);
-      if (mode === "real") {
-        await executeRealExperiment(baselineId, datasetObj);
-      } else {
-        await executeSimulatedExperiment(baselineId, datasetObj);
-      }
+      addOrchestratorLog(`Starting baseline experiment ${baselineId}.`);
+      await executeExperiment(baselineId, datasetObj, "local_fallback");
 
-      addOrchestratorLog(`[SCHEDULER ACTIVATED] Triggering parallel cloud training runs for specialist fleet of size ${queueIds.length}...`);
+      addOrchestratorLog(`Starting ${queueIds.length} worker experiments.`);
 
       // Execute all specialist agent training experiments concurrently in parallel
       await Promise.all(
         queueIds.map(async (id) => {
           if (run.status !== "running") return;
           const currentExp = run.experiments[id];
-          addOrchestratorLog(`[TASK START] Deploying parallel sandbox training for Expert candidate "${currentExp?.agentName || id}"...`);
+          addOrchestratorLog(`Starting worker ${currentExp?.agentName || id}.`);
           try {
-            if (mode === "real") {
-              await executeRealExperiment(id, datasetObj);
-            } else {
-              await executeSimulatedExperiment(id, datasetObj);
-            }
+            await executeExperiment(id, datasetObj, requestedMode);
           } catch (err: any) {
-            addOrchestratorLog(`[CRITICAL ERROR] Parallel execution failed for agent "${currentExp?.agentName || id}": ${err.message}`);
+            if (currentExp) {
+              currentExp.status = "failed";
+              currentExp.error = err.message;
+              currentExp.latestLog = err.message;
+            }
+            addOrchestratorLog(`Execution failed for ${currentExp?.agentName || id}: ${err.message}`);
           }
         })
       );
@@ -163,13 +193,23 @@ app.post("/api/swarm/start", async (req, res) => {
       // Automatically complete study once all queue items are evaluated
       run.status = "completed";
       const leaderNode = run.experiments[run.bestExperimentId || ""];
-      addOrchestratorLog(`[STUDY COMPLETED] Optimization pipeline concluded. Best candidate: "${run.bestExperimentId}" proposed by "${leaderNode?.agentName || "Baseline"}" achieving score ${leaderNode?.metrics?.weightedScore?.toFixed(1) || 0}`);
+      addOrchestratorLog(`Study completed. Current best model: ${leaderNode?.agentName || "none"} with score ${leaderNode?.metrics?.weightedScore?.toFixed(1) || 0}.`);
       console.log(`[INFO] Swarm Run ${run.id} finished successfully. Best agent model: ${run.bestExperimentId}`);
     })();
 
   } catch (err: any) {
     console.error(`[ERROR] Failed to start swarm run: ${err.message}`);
     // Non-blocking fallback
+  }
+});
+
+app.post("/api/swarm/stop", (req, res) => {
+  serverLog("/api/swarm/stop", "POST", req.body);
+  try {
+    const run = stopActiveRun();
+    res.json({ status: run.status, runId: run.id });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -185,13 +225,14 @@ app.post("/api/swarm/branch", async (req, res) => {
       return res.status(400).json({ error: "Parent node is missing or training is incomplete." });
     }
 
-    addOrchestratorLog(`[MUTATION TRIGGER] Requested child mutation of parent node "${parentId}"...`);
+    const requestedMode: ExecutionMode = mode === "managed_agent" ? "managed_agent" : "local_fallback";
+    addOrchestratorLog(`Branch requested from parent ${parentId}.`);
     const childId = `exp_${run.id}_child_${Date.now().toString().slice(-4)}`;
     res.json({ status: "branching_enqueued", childId });
 
     // Ask Gemini to formulate an evolved hypothesis matching the parent performance
     console.log(`[INFO] Suggesting evolved machine-learning settings using parents results...`);
-    addOrchestratorLog(`[PROMPT STRATEGY] Prompting Gemini Flash director to perform a genetic mutation analysis on configuration: ${JSON.stringify(parentNode.hyperparameters)}. Base goal is to improve performance from parent Val Loss: ${parentNode.metrics.valLoss}`);
+    addOrchestratorLog(`Generating follow-up hypothesis from parent valLoss ${parentNode.metrics.valLoss}.`);
     
     const childHyp = await branchHypothesisFromParent({
       id: parentNode.id,
@@ -212,21 +253,17 @@ app.post("/api/swarm/branch", async (req, res) => {
       notes: childHyp.notes
     });
 
-    addOrchestratorLog(`[CHILD REGISTERED] Evolved Mutant "${childHyp.name}" (${childHyp.role}) generated with mutated hyperparameter settings. Node enqueued.`);
+    addOrchestratorLog(`Child experiment registered: ${childHyp.name} (${childHyp.role}).`);
 
     // Run child training asynchronously
     const datasetObj = getDatasetById(parentNode.datasetId);
     (async () => {
-      addOrchestratorLog(`[TASK START] Spawning background worker execution for mutant child node "${childId}"...`);
-      if (mode === "real") {
-        await executeRealExperiment(childId, datasetObj);
-      } else {
-        await executeSimulatedExperiment(childId, datasetObj);
-      }
+      addOrchestratorLog(`Starting child worker ${childId}.`);
+      await executeExperiment(childId, datasetObj, requestedMode);
     })();
 
   } catch (err: any) {
-    addOrchestratorLog(`[MUTATION ERROR] Crossover mutation proposal failed: ${err.message}`);
+    addOrchestratorLog(`Branch failed: ${err.message}`);
     console.error(`[ERROR] Evolving branch failed: ${err.message}`);
   }
 });
@@ -243,17 +280,16 @@ app.post("/api/swarm/generate_model_card", async (req, res) => {
       return res.status(404).json({ error: "Champion model not found." });
     }
 
-    addOrchestratorLog(`[COMPILATION COMMAND] User requested publication Hugging Face Model Card compilation for leading model "${championId}".`);
-    addOrchestratorLog(`[ORCHESTRATOR DECISION] Structuring statistical results, epoch loss curves, parameter trade-offs, and genealogical metadata as instruction context for Gemini.`);
+    addOrchestratorLog(`Model card requested for ${championId}.`);
 
     const allExps = Object.values(run.experiments);
     console.log(`[INFO] Prompting Google Gemini to synthesize HF model card...`);
     const cardMarkdown = await generateFinalModelCard(run.objective, championNode, allExps);
 
-    addOrchestratorLog(`[COMPILATION SUCCESS] Publication-ready markdown drafted successfully by Gemini Flash.`);
+    addOrchestratorLog(`Model card draft returned by Gemini Flash.`);
     res.json({ markdown: cardMarkdown });
   } catch (err: any) {
-    addOrchestratorLog(`[COMPILATION ERROR] Synthesis failed: ${err.message}`);
+    addOrchestratorLog(`Model card generation failed: ${err.message}`);
     res.status(500).json({ error: err.message });
   }
 });
@@ -271,16 +307,22 @@ app.post("/api/swarm/test_eval", (req, res) => {
     }
 
     const targetLength = Math.min(250, length || 100);
-    const runFolder = path.join(process.cwd(), "runs", experimentId);
+    const runFolder = path.join(process.cwd(), "runs", run.id, experimentId);
     const checkpointFile = path.join(runFolder, "checkpoint.json");
+    const checkpointCandidates = [
+      node.artifactManifest?.checkpointPath
+        ? path.join(process.cwd(), node.artifactManifest.checkpointPath)
+        : null,
+      checkpointFile
+    ].filter(Boolean) as string[];
+    const resolvedCheckpoint = checkpointCandidates.find((candidate) => fs.existsSync(candidate));
 
     let generated = "";
+    const checkpoint = resolvedCheckpoint ? loadCheckpoint(resolvedCheckpoint) : null;
 
-    // 1. If checkpoint exists, query the actual weight matrices on disk!
-    if (fs.existsSync(checkpointFile)) {
-      console.log(`[INFO] Querying real learned checkpoint file on disk: ${checkpointFile}`);
-      const raw = fs.readFileSync(checkpointFile, "utf8");
-      const { vocab, charToIndex, weights } = JSON.parse(raw);
+    if (checkpoint) {
+      console.log(`[INFO] Querying learned checkpoint file on disk: ${resolvedCheckpoint}`);
+      const { vocab, charToIndex, weights } = checkpoint;
       const vocabSize = vocab.length;
 
       let current = promptText ? promptText[promptText.length - 1] : " ";
@@ -311,31 +353,18 @@ app.post("/api/swarm/test_eval", (req, res) => {
         current = nextChar;
       }
     } else {
-      // 2. Play-bench simulation helper when no checkpoint was written to file (e.g. simulated runs mode)
-      console.log(`[INFO] Checkpoint not found. Generating high-quality Markov fallback completions...`);
-      const seedText = getDatasetById(node.datasetId).sampleText;
-      const seedWords = seedText.split(" ");
-      generated = promptText || "Once";
-      let currentWord = generated.split(" ").pop() || "Once";
-
-      for (let i = 0; i < 20; i++) {
-        const matches: string[] = [];
-        for (let w = 0; w < seedWords.length - 1; w++) {
-          if (seedWords[w].toLowerCase() === currentWord.toLowerCase()) {
-            matches.push(seedWords[w + 1]);
-          }
-        }
-        const nextWord = matches.length > 0
-          ? matches[Math.floor(Math.random() * matches.length)]
-          : seedWords[Math.floor(Math.random() * seedWords.length)];
-        generated += " " + nextWord;
-        currentWord = nextWord;
-      }
+      return res.status(409).json({
+        code: "CHECKPOINT_UNAVAILABLE",
+        error: `No checkpoint artifact is available for ${experimentId}. This result has metrics, but the playbench can only sample models that produced checkpoint.json.`
+      });
     }
 
     res.json({ generatedText: generated });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({
+      code: "CHECKPOINT_INVALID",
+      error: err.message
+    });
   }
 });
 

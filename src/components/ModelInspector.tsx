@@ -31,7 +31,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       <div className="bg-zinc-50 border border-zinc-250 border-dashed rounded-xl p-8 flex flex-col items-center justify-center text-center text-zinc-400 select-none h-64">
         <Compass size={36} className="text-zinc-300 mb-3" />
         <span className="font-semibold text-zinc-600 block text-sm">No Sandbox Selected</span>
-        <span className="text-[11px] text-zinc-400 mt-1">Select any agent card or tree branch above to inspect its real training files.</span>
+        <span className="text-[11px] text-zinc-400 mt-1">Select any agent card or tree branch above to inspect its artifact files.</span>
       </div>
     );
   }
@@ -175,7 +175,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
               </span>
               <div className="bg-zinc-50 border border-zinc-200 rounded-lg p-4 prose prose-sm max-w-none text-xs text-zinc-700 leading-relaxed space-y-3 select-text">
                 <div className="font-semibold text-sm text-zinc-900 flex items-center gap-1">
-                  <ArrowRight size={13} className="text-zinc-500" /> Executive Research Summary
+                  <ArrowRight size={13} className="text-zinc-500" /> Research Summary
                 </div>
                 <p className="italic bg-white p-2.5 rounded border border-zinc-100 text-zinc-600 leading-normal">
                   "{node.notes || "No research analysis summary was generated for this baseline configuration."}"

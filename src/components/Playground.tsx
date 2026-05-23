@@ -22,21 +22,25 @@ export const Playground: React.FC<PlaygroundProps> = ({
   completedExperiments,
   initialSelectedId,
 }) => {
+  const playableExperiments = completedExperiments.filter((experiment) => Boolean(experiment.artifactManifest?.checkpointPath));
   const [selectedId, setSelectedId] = useState<string>("");
   const [promptText, setPromptText] = useState<string>("Once");
   const [length, setLength] = useState<number>(100);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [outputText, setOutputText] = useState<string>("");
+  const [outputTone, setOutputTone] = useState<"default" | "error" | "notice">("default");
   const [copied, setCopied] = useState<boolean>(false);
 
   // Sync selectedId with the active layout selection
   useEffect(() => {
-    if (initialSelectedId) {
+    if (initialSelectedId && playableExperiments.some((experiment) => experiment.id === initialSelectedId)) {
       setSelectedId(initialSelectedId);
-    } else if (completedExperiments.length > 0 && !selectedId) {
-      setSelectedId(completedExperiments[0].id);
+    } else if (playableExperiments.length > 0 && !playableExperiments.some((experiment) => experiment.id === selectedId)) {
+      setSelectedId(playableExperiments[0].id);
+    } else if (playableExperiments.length === 0) {
+      setSelectedId("");
     }
-  }, [initialSelectedId, completedExperiments]);
+  }, [initialSelectedId, playableExperiments, selectedId]);
 
   console.log(`[INFO] Rendering Model Playground. Active Selection: ${selectedId}`);
 
@@ -48,6 +52,7 @@ export const Playground: React.FC<PlaygroundProps> = ({
 
     setIsGenerating(true);
     setOutputText("");
+    setOutputTone("default");
 
     console.log(`[INFO] Triggering playground evaluation on model: ${selectedId}`);
 
@@ -62,11 +67,13 @@ export const Playground: React.FC<PlaygroundProps> = ({
         })
       });
 
+      const data = await response.json();
       if (!response.ok) {
-        throw new Error("Evaluation endpoint failed");
+        const error = new Error(data.error || "Evaluation endpoint failed") as Error & { code?: string };
+        error.code = data.code;
+        throw error;
       }
 
-      const data = await response.json();
       const output = data.generatedText || "";
 
       // Typewriter streaming effect
@@ -83,7 +90,12 @@ export const Playground: React.FC<PlaygroundProps> = ({
 
     } catch (err: any) {
       console.error(`[ERROR] Generation failed: ${err.message}`);
-      setOutputText(`[CRITICAL ERROR] Failed to perform inference on selected model checkpoint files:\n${err.message}`);
+      setOutputTone(err.code === "CHECKPOINT_UNAVAILABLE" ? "notice" : "error");
+      setOutputText(
+        err.code === "CHECKPOINT_UNAVAILABLE"
+          ? `Checkpoint unavailable for this result.\n${err.message}`
+          : `Inference failed while reading the selected checkpoint.\n${err.message}`
+      );
       setIsGenerating(false);
     }
   };
@@ -103,17 +115,22 @@ export const Playground: React.FC<PlaygroundProps> = ({
       <div>
         <h3 className="text-sm font-semibold text-zinc-900 tracking-tight flex items-center gap-2">
           <Sparkles size={16} className="text-amber-500" />
-          Interactive Model Play-bench
+          Model Playbench
         </h3>
         <p className="text-[11px] text-zinc-500">
-          Load trained bigram parameters from disk checkpoints and evaluate text completions.
+          Test a completed checkpoint with a prompt.
         </p>
       </div>
 
       {completedExperiments.length === 0 ? (
         <div className="bg-zinc-50 border border-zinc-200 border-dashed rounded-lg py-10 px-4 text-center text-zinc-400 select-none">
           <Cpu size={24} className="mx-auto mb-2 text-zinc-300" />
-          <span className="text-[11px] block">Wait for at least one swarm agent experiment to finish to unlock the interactive prediction play-bench.</span>
+          <span className="text-[11px] block">No completed checkpoints yet.</span>
+        </div>
+      ) : playableExperiments.length === 0 ? (
+        <div className="bg-zinc-50 border border-zinc-200 border-dashed rounded-lg py-10 px-4 text-center text-zinc-500 select-none">
+          <Cpu size={24} className="mx-auto mb-2 text-zinc-300" />
+          <span className="text-[11px] block">Completed experiments exist, but none produced checkpoint.json artifacts that can be sampled here.</span>
         </div>
       ) : (
         <div className="space-y-4">
@@ -121,14 +138,14 @@ export const Playground: React.FC<PlaygroundProps> = ({
             {/* Model Select */}
             <div className="flex flex-col space-y-1">
               <label className="text-[9px] uppercase tracking-wide font-semibold text-zinc-400 block select-none">
-                Target Model
+                Target model
               </label>
               <select
                 value={selectedId}
                 onChange={(e) => setSelectedId(e.target.value)}
                 className="bg-white border border-zinc-200 rounded-lg px-2.5 py-1.5 text-xs text-zinc-800 font-medium focus:outline-none focus:ring-1 focus:ring-zinc-950"
               >
-                {completedExperiments.map((exp) => (
+                {playableExperiments.map((exp) => (
                   <option key={exp.id} value={exp.id}>
                     {exp.id.includes("baseline") ? "Baseline bigram" : `${exp.agentName} (Scr: ${exp.metrics?.weightedScore})`}
                   </option>
@@ -139,7 +156,7 @@ export const Playground: React.FC<PlaygroundProps> = ({
             {/* Prompt token */}
             <div className="flex flex-col space-y-1">
               <label className="text-[9px] uppercase tracking-wide font-semibold text-zinc-400 block select-none">
-                Seed Words / Letters
+                Prompt
               </label>
               <div className="relative">
                 <input
@@ -157,7 +174,7 @@ export const Playground: React.FC<PlaygroundProps> = ({
             {/* Length parameter slider */}
             <div className="flex flex-col space-y-1">
               <div className="flex items-center justify-between text-[9px] uppercase tracking-wide font-semibold text-zinc-400 block select-none">
-                <span>Output tokens count</span>
+                <span>Output tokens</span>
                 <span className="font-mono">{length} tokens</span>
               </div>
               <div className="flex items-center gap-2.5 pt-1.5">
@@ -185,12 +202,12 @@ export const Playground: React.FC<PlaygroundProps> = ({
             {isGenerating ? (
               <>
                 <Cpu size={14} className="animate-spin text-zinc-400" />
-                <span>Computing transition probabilities...</span>
+                <span>Running inference</span>
               </>
             ) : (
               <>
                 <Play size={12} className="fill-white" />
-                <span>Generate Predictions</span>
+                <span>Run inference</span>
               </>
             )}
           </button>
@@ -198,16 +215,22 @@ export const Playground: React.FC<PlaygroundProps> = ({
           {/* Output Display panel */}
           <div className="space-y-1">
             <span className="text-[9px] uppercase tracking-wide font-semibold text-zinc-400 block select-none">
-              Inference Terminus
+              Output
             </span>
 
             <div className="relative bg-zinc-950 border border-zinc-900 rounded-lg p-3 min-h-[110px] flex flex-col justify-between">
               {/* Output log */}
-              <div className="font-mono text-zinc-100 text-xs leading-relaxed select-text min-h-[50px] whitespace-pre-wrap">
+              <div className={`font-mono text-xs leading-relaxed select-text min-h-[50px] whitespace-pre-wrap ${
+                outputTone === "error"
+                  ? "text-red-200"
+                  : outputTone === "notice"
+                    ? "text-amber-200"
+                    : "text-zinc-100"
+              }`}>
                 {outputText ? (
                   outputText
                 ) : (
-                  <span className="text-zinc-600 italic select-none">Output predictions will stream character-by-character here...</span>
+                  <span className="text-zinc-600 italic select-none">Output will stream here.</span>
                 )}
                 {isGenerating && <span className="w-1.5 h-3 bg-zinc-100 inline-block ml-1 animate-pulse" />}
               </div>

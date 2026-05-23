@@ -60,7 +60,7 @@ export const FrontierPlot: React.FC<FrontierPlotProps> = ({
       id: e.id,
       name: e.id.includes("baseline") ? "Baseline" : e.agentName,
       params: e.metrics!.paramCount,
-      bitsPerCharacter: e.metrics!.bitsPerCharacter,
+      bitsPerCharacter: e.metrics!.bitsPerCharacter ?? e.metrics!.valLoss / Math.log(2),
       score: e.metrics!.weightedScore,
       isFrontier: false
     }));

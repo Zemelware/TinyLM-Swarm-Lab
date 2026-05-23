@@ -20,7 +20,7 @@ function getAiClient(): GoogleGenAI {
   if (!aiClient) {
     const key = process.env.GEMINI_API_KEY;
     if (!key || key.includes("MY_GEMINI_API_KEY")) {
-      console.log(`[WARNING] GEMINI_API_KEY is not defined or contains default placeholder. Operating in Simulated advisor mode.`);
+      console.log(`[WARNING] GEMINI_API_KEY is not defined or contains default placeholder. Using static hypothesis presets.`);
     }
     aiClient = new GoogleGenAI({
       apiKey: key || "placeholder-key",
@@ -35,12 +35,58 @@ function getAiClient(): GoogleGenAI {
 }
 
 // Structured schemas for structured JSON responses
-export interface SimulatedAgentPayload {
+export interface ExperimentBriefPayload {
   name: string;
   role: string;
   hypothesis: string;
   hyperparameters: Hyperparameters;
   notes: string;
+}
+
+const NAME_FOCUS_WORDS = [
+  "Learning Rate",
+  "Embedding Width",
+  "Batch Size",
+  "Epoch Schedule",
+  "Layer Depth",
+  "Attention Heads",
+  "Stability",
+  "Efficiency"
+];
+
+function readableFocusFromBrief(brief: Partial<ExperimentBriefPayload>, index: number): string {
+  const text = `${brief.role || ""} ${brief.hypothesis || ""}`.toLowerCase();
+  if (text.includes("learning rate") || text.includes("lr")) return "Learning Rate";
+  if (text.includes("embed") || text.includes("dimension")) return "Embedding Width";
+  if (text.includes("batch")) return "Batch Size";
+  if (text.includes("epoch") || text.includes("plateau")) return "Epoch Schedule";
+  if (text.includes("layer") || text.includes("depth")) return "Layer Depth";
+  if (text.includes("head") || text.includes("attention")) return "Attention Heads";
+  if (text.includes("stability") || text.includes("variance")) return "Stability";
+  if (text.includes("efficiency") || text.includes("pareto") || text.includes("lightweight")) return "Efficiency";
+  return NAME_FOCUS_WORDS[index % NAME_FOCUS_WORDS.length];
+}
+
+function formatSubagentName(brief: Partial<ExperimentBriefPayload>, index: number, runTag: string): string {
+  const candidate = (brief.name || "")
+    .replace(/\b(Dr|Prof|Professor|Mr|Ms|Mrs)\.?\s+/gi, "")
+    .replace(/\b(bot|specialist|investigator)\b/gi, "")
+    .replace(/[_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const containsHonorific = /\b(Dr|Prof|Professor|Mr|Ms|Mrs)\.?\b/i.test(brief.name || "");
+  const generic = !candidate || /^agent\b/i.test(candidate) || candidate.length < 4;
+  const focus = readableFocusFromBrief(brief, index);
+  const baseName = containsHonorific || generic ? `${focus} Explorer` : candidate;
+  return `${baseName} ${runTag}-${index + 1}`;
+}
+
+function normalizeExperimentBriefs(briefs: ExperimentBriefPayload[], runTag: string): ExperimentBriefPayload[] {
+  return briefs.map((brief, index) => ({
+    ...brief,
+    name: formatSubagentName(brief, index, runTag)
+  }));
 }
 
 /**
@@ -60,10 +106,13 @@ function logGenAiCall(method: string, model: string, prompt: string, config: any
  * @param numAgents Number of agents to spawn (propose settings for)
  * @returns Array of generated agent researcher specs and hyperparameters
  */
-export async function generateInitialHypotheses(objective: string, numAgents: number = 4): Promise<SimulatedAgentPayload[]> {
+export async function generateInitialHypotheses(objective: string, numAgents: number = 4): Promise<ExperimentBriefPayload[]> {
+  const runTag = Date.now().toString().slice(-5);
   const prompt = `You are a Senior Machine Learning Architect directing an autonomous agent research lab.
 Your objective: "${objective}".
-Propose exactly ${numAgents} creative machine learning specialists with distinct agent roles, unique hypotheses, and customized hyperparameter configurations to optimize a Character-Level Bigram Neural Network.
+Propose exactly ${numAgents} creative machine learning subagents with distinct roles, unique hypotheses, and customized hyperparameter configurations to optimize a Character-Level Bigram Neural Network.
+Name each subagent with a clear user-facing functional label, such as "Learning Rate Explorer" or "Embedding Width Mapper".
+Do not use academic honorifics or persona titles such as Dr., Prof., Professor, Mr., Ms., or Mrs.
 The hyperparameter boundaries are:
 - numLayers: 1 to 4
 - numHeads: 1 to 8
@@ -81,7 +130,7 @@ Provide your response in raw structured JSON matching the requested model.`;
       items: {
         type: Type.OBJECT,
         properties: {
-          name: { type: Type.STRING, description: "Professional name for the agent, e.g. Dr. LearningRate-Investigator" },
+          name: { type: Type.STRING, description: "Clear functional subagent name with no academic honorifics, e.g. Learning Rate Explorer" },
           role: { type: Type.STRING, description: "The agent's scientific specialization area" },
           hypothesis: { type: Type.STRING, description: "A highly detailed hypothesis detailing how this choice of hyperparameters changes bigram model convergence" },
           notes: { type: Type.STRING, description: "A detailed brief advising the sandbox runner what key items to test." },
@@ -118,34 +167,34 @@ Provide your response in raw structured JSON matching the requested model.`;
 
     const text = response.text || "[]";
     logGenAiCall("generateInitialHypotheses", CENTRAL_CONFIG.models.orchestratorModel, prompt, configObj, text);
-    return JSON.parse(text);
+    return normalizeExperimentBriefs(JSON.parse(text), runTag);
   } catch (err: any) {
     console.log(`[INFO] generateInitialHypotheses fell back to static presets reasoning: ${err.message}`);
     
     const defaultAgents = [
       {
-        name: "Dr. Float-Architect",
+        name: "Learning Rate Explorer",
         role: "Learning Rate Analyst",
         hypothesis: "A high learning rate (0.25) with small batch size enables rapid loss exploration in bigram token embeddings.",
         notes: "Testing aggressive learning rate of 0.25 combined with tight mini-batches to optimize early step convergences.",
         hyperparameters: { numLayers: 1, numHeads: 1, embedDim: 16, learningRate: 0.25, batchSize: 16, epochs: 4 }
       },
       {
-        name: "Astra-Regularizer Bot",
+        name: "Embedding Width Mapper",
         role: "Regularization Engineer",
         hypothesis: "Medium dimensions (embedDim: 32) paired with conservative bounds prevents over-indexing on frequent bigram letters.",
         notes: "Aims to analyze validation generalizability by increasing dimensions to 32 while holding learning rates steady at 0.05.",
         hyperparameters: { numLayers: 1, numHeads: 2, embedDim: 32, learningRate: 0.05, batchSize: 32, epochs: 4 }
       },
       {
-        name: "Tied-Weights Specialist",
+        name: "Efficiency Scout",
         role: "Dimension Efficiency Analyst",
         hypothesis: "Reducing embedding widths (embedDim: 8) allows extremely lightweight models with near-zero runtime trade-offs.",
         notes: "Scaling parameter limits down aggressively to 8 dimensions to maximize efficiency and build a strong Pareto boundary node.",
         hyperparameters: { numLayers: 1, numHeads: 1, embedDim: 8, learningRate: 0.1, batchSize: 8, epochs: 4 }
       },
       {
-        name: "Epochs-Investigator",
+        name: "Epoch Schedule Mapper",
         role: "Loss Plateau Specialist",
         hypothesis: "Extending epochs to 6 with standard learning rate (0.15) achieves asymptotic optimization bounds near baseline limits.",
         notes: "Giving more CPU iterations to see if bigram probability clusters saturate before finishing our allotted limit.",
@@ -153,14 +202,14 @@ Provide your response in raw structured JSON matching the requested model.`;
       }
     ];
 
-    const fallback: SimulatedAgentPayload[] = [];
+    const fallback: ExperimentBriefPayload[] = [];
     for (let i = 0; i < numAgents; i++) {
       if (i < defaultAgents.length) {
         fallback.push(defaultAgents[i]);
       } else {
         const factor = i + 1;
         fallback.push({
-          name: `Agent Spark-${factor}`,
+          name: `${NAME_FOCUS_WORDS[i % NAME_FOCUS_WORDS.length]} Explorer`,
           role: `Stochastic Specialist ${factor}`,
           hypothesis: `Integrating a balanced batchSize of ${Math.min(64, 8 * factor)} and learningRate of ${parseFloat((0.05 * factor).toFixed(3))} controls standard error propagation.`,
           notes: `Evaluating dynamic variant ${factor} for parameter boundary exploration.`,
@@ -175,7 +224,7 @@ Provide your response in raw structured JSON matching the requested model.`;
         });
       }
     }
-    return fallback;
+    return normalizeExperimentBriefs(fallback, runTag);
   }
 }
 
@@ -186,7 +235,8 @@ Provide your response in raw structured JSON matching the requested model.`;
  */
 export async function branchHypothesisFromParent(
   parentNode: { id: string; hyperparameters: Hyperparameters; metrics: any; hypothesis: string }
-): Promise<SimulatedAgentPayload> {
+): Promise<ExperimentBriefPayload> {
+  const runTag = Date.now().toString().slice(-5);
   const prompt = `You are an ML research assistant. A parent experiment was completed:
 - Hypothesis: "${parentNode.hypothesis}"
 - Configurations: ${JSON.stringify(parentNode.hyperparameters)}
@@ -196,6 +246,7 @@ Formulate a child experiment that either:
 1. Explores a hyperparameter gradient in the same direction (if performance was successful).
 2. Proposes a mitigation/course-correct configuration (if performance degraded).
 
+Use a clear functional subagent name with no academic honorifics or persona titles such as Dr., Prof., Professor, Mr., Ms., or Mrs.
 Explain the logic and return a clean, refined parameters configuration in raw structured JSON matching the requested model schema.`;
 
   const configObj = {
@@ -239,14 +290,14 @@ Explain the logic and return a clean, refined parameters configuration in raw st
 
     const text = response.text || "{}";
     logGenAiCall("branchHypothesisFromParent", CENTRAL_CONFIG.models.orchestratorModel, prompt, configObj, text);
-    return JSON.parse(text);
+    return normalizeExperimentBriefs([JSON.parse(text)], runTag)[0];
   } catch (err: any) {
     console.log(`[INFO] branchHypothesisFromParent fell back to static presets logic: ${err.message}`);
     // Evolved fallback depending on the parent's parameters
     const parentLr = parentNode.hyperparameters.learningRate;
     const parentDim = parentNode.hyperparameters.embedDim;
-    return {
-      name: `Dr. Descending-Evol_${Date.now().toString().slice(-4)}`,
+    return normalizeExperimentBriefs([{
+      name: "Descent Tuning Explorer",
       role: "Swarm Evolutionary Analyst",
       hypothesis: `Descent search branching from parent ${parentNode.id}: Slightly decaying learning rate to ${parseFloat((parentLr * 0.8).toFixed(3))} while maintaining dim ${parentDim} yields safer and tighter stochastic descent.`,
       notes: "Tuning the previous configuration to minimize variance and secure the Pareto frontier.",
@@ -258,7 +309,7 @@ Explain the logic and return a clean, refined parameters configuration in raw st
         batchSize: parentNode.hyperparameters.batchSize,
         epochs: Math.min(6, parentNode.hyperparameters.epochs + 1)
       }
-    };
+    }], runTag)[0];
   }
 }
 
@@ -290,7 +341,7 @@ ${JSON.stringify(allExperiments.map(e => ({ id: e.id, agent: e.agentName, score:
 Include these sections in your response:
 1. **Model Details**: Basic metadata and naming.
 2. **Intended Use Cases**: Limitations and edge device deployment scopes.
-3. **Training & Optimization History**: Detail how the swarm parallel agents collaborated, how we branched configurations, and the champion model's evolutionary lineage.
+3. **Training & Optimization History**: Detail how the orchestrator scheduled worker experiments, how configurations branched, and the champion model's lineage.
 4. **Performance & Pareto Analysis**: Analyze the trade-offs of Size vs validation loss bits/character vs runtime.
 5. **How to Reproduce**: Detailed setup guidelines.
 
@@ -320,13 +371,13 @@ tags:
 - tiny-language-model
 - bigram-network
 - swarm-discovered
-- model-foundry
+- artifact-contract
 license: apache-2.0
 ---
 
 # Swarm-Discovered TinyLM [${winnerNode.id}]
 
-This model card details the optimized low-parameter language model discovered autonomously by the **TinyLM Swarm Lab** under a strict parameter and compute timescale budget.
+This model card details the low-parameter language model selected by **TinyLM Swarm Lab** under a strict parameter and compute timescale budget.
 
 ## 1. Model Details
 - **Discovered By**: TinyLM Swarm Lab Orchestrator & Specialist Fleet
@@ -340,7 +391,7 @@ This model card details the optimized low-parameter language model discovered au
 The swarm was commissioned to solve the challenge: 
 > *"${obj}"*
 
-Specialist agents were deployed in isolated sandbox workspace directories, modifying training rates, dimensions, and batch metrics. A parent-child branching structure was explored dynamically to construct an optimal frontier:
+Worker experiments wrote artifacts in isolated run directories while varying learning rates, dimensions, and batch metrics. A parent-child branching structure was explored to construct an efficiency frontier:
 
 | Experiment ID | Discovered By | Learning Rate | Batch Size | Validation Loss | Weighted Score |
 | :--- | :--- | :---: | :---: | :---: | :---: |

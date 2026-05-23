@@ -1,267 +1,341 @@
-/**
- * @file managed_agents.ts
- * @description This module handles the registration, invocation, and lifecycle management
- * of dynamic, server-side Google GenAI Managed Agents. It leverages the @google/genai SDK
- * to provision specialists (e.g., Dr. Float-Architect, Astra-Regularizer Bot) with custom
- * system instructions, and executes multi-turn or context-bound interactions using the interactions API.
- *
- * Managed agents act as distinct AI personas. When initialized:
- * 1. They are registered via `ai.agents.create` with an explicit ID, description, and system identity.
- * 2. They are invoked using `ai.interactions.create` or fallback model generation.
- * 3. If the environment credentials (API key) restrict enterprise features, the client gracefully
- *    intercepts, logging a trace info line, and falls back to a custom model prompt containing the system identity.
- *
- * Use Cases:
- * 1. Provisioning a fleet of 2 to 8 distinct scientific expert agents with isolated instructions of the ML problem.
- * 2. Invoking specialized researcher reasoning to generate evolved parameters from a parent experiment node.
- * 3. Simulating/mocking cloud agents with absolute fidelity on localized setups when credentials are restricted.
- */
-
 import { GoogleGenAI } from "@google/genai";
-import { CENTRAL_CONFIG } from "../config.js";
 
-// In-memory registry storing configured Managed Agent entities
-const managedAgentsRegistry: Map<string, ManagedAgentSpec> = new Map();
+const ANTIGRAVITY_AGENT_ID = "antigravity-preview-05-2026";
 
-/**
- * Metadata specification for managed agents in the lab.
- */
+export type ManagedAgentStatus = "not_requested" | "provisioning" | "active" | "unavailable" | "failed";
+
 export interface ManagedAgentSpec {
   id: string;
   name: string;
   role: string;
   systemInstruction: string;
-  status: "provisioning" | "active" | "fallback_active" | "failed";
+  status: ManagedAgentStatus;
   errorDetails?: string;
+  createdOnManagedAgent: boolean;
   createdOnCloud?: boolean;
 }
 
-// Global helper to build GoogleGenAI client consistently
+interface ManagedExperimentRequest {
+  agentId: string;
+  experimentId: string;
+  hypothesis: string;
+  config: Record<string, unknown>;
+  datasetText: string;
+  timeoutMs: number;
+}
+
+interface ManagedExperimentResult {
+  config: Record<string, unknown>;
+  metrics: {
+    valLoss: number;
+    bitsPerCharacter?: number;
+    paramCount: number;
+    runtimeMs: number;
+  };
+  notes: string;
+  trainLog: string;
+  modelCard?: string;
+  checkpoint?: {
+    vocab: string[];
+    charToIndex: Record<string, number>;
+    weights: number[][];
+  };
+}
+
+const managedAgentsRegistry: Map<string, ManagedAgentSpec> = new Map();
 let aiClient: GoogleGenAI | null = null;
+
 function getAiClient(): GoogleGenAI {
   if (!aiClient) {
-    const key = process.env.GEMINI_API_KEY;
     aiClient = new GoogleGenAI({
-      apiKey: key || "placeholder-key",
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build"
-        }
-      }
+      apiKey: process.env.GEMINI_API_KEY
     });
   }
   return aiClient;
 }
 
-/**
- * Standard info logging wrapper to adhere to additional instructions.
- * @param functionName Calling function name
- * @param params Logged inputs and settings
- * @param message Human readable descriptive details
- */
-function logInfo(functionName: string, params: Record<string, any>, message: string) {
-  console.log(`[INFO] [${new Date().toISOString()}] Function "${functionName}" invoked with params: ${JSON.stringify(params)}. Details: ${message}`);
+function cleanAgentId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 60);
 }
 
-/**
- * Dedicated GenAI telemetry logger to trace prompt and outputs.
- * @param method Endpoint/SDK method used
- * @param agentOrModel Name of target agent or model
- * @param prompt Prompt payload sent to server
- * @param config Associated configuration parameters
- * @param output Response generated, stripped of block weights/binary
- */
-function logGenAiCall(method: string, agentOrModel: string, prompt: string, config: any, output: string) {
-  console.log(`[INFO_GENAI] [${new Date().toISOString()}] Called GenAI via: ${method}`);
-  console.log(`[INFO_GENAI] Agent/Model: ${agentOrModel}`);
-  console.log(`[INFO_GENAI] Prompt: "${prompt.slice(0, 200)}..."`);
-  console.log(`[INFO_GENAI] Config: ${JSON.stringify(config)}`);
-  console.log(`[INFO_GENAI] Response: "${output.slice(0, 250)}..."`);
+function hasUsableGeminiKey(): boolean {
+  const key = process.env.GEMINI_API_KEY;
+  return Boolean(key && !key.includes("MY_GEMINI_API_KEY") && key.trim().length > 20);
 }
 
-/**
- * Registers and spins up a managed agent on Google GenAI service, gracefully falling back if unavailable.
- * @param id Unique identifier string for the agent resource
- * @param name Professional human-friendly advisor name
- * @param role Scientific focus target
- * @param systemInstruction Instruction guidelines driving this specialized researcher
- * @returns Provisioned agent spec record
- */
+function extractJsonObject(text: string): any {
+  const fenced = text.match(/```json\s*([\s\S]*?)\s*```/i);
+  const body = fenced ? fenced[1] : text;
+  const start = body.indexOf("{");
+  const end = body.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error("Managed Agent response did not include a JSON artifact bundle.");
+  }
+  return JSON.parse(body.slice(start, end + 1));
+}
+
+function buildRemoteExperimentScript(request: ManagedExperimentRequest): string {
+  const datasetJson = JSON.stringify(request.datasetText);
+  const configJson = JSON.stringify(request.config, null, 2);
+  const hypothesisJson = JSON.stringify(request.hypothesis);
+  const experimentIdJson = JSON.stringify(request.experimentId);
+
+  return `import json
+import math
+import random
+import time
+
+experiment_id = ${experimentIdJson}
+hypothesis = ${hypothesisJson}
+config = ${configJson}
+raw_text = ${datasetJson}
+
+start = time.time()
+random.seed(1009)
+raw_text = (raw_text or "").strip()
+if len(raw_text) < 2:
+    raise ValueError("dataset must contain at least two characters")
+
+vocab = sorted(set(raw_text) | {" "})
+char_to_index = {ch: i for i, ch in enumerate(vocab)}
+vocab_size = len(vocab)
+pairs = [(char_to_index[raw_text[i]], char_to_index[raw_text[i + 1]]) for i in range(len(raw_text) - 1)]
+random.shuffle(pairs)
+split_at = max(1, int(len(pairs) * 0.8))
+train_pairs = pairs[:split_at] or pairs
+val_pairs = pairs[split_at:] or train_pairs
+
+epochs = max(1, int(config.get("epochs", 4)))
+learning_rate = float(config.get("learningRate", 0.08))
+batch_size = max(1, int(config.get("batchSize", 16)))
+regularization = float(config.get("regularization", 0.001))
+
+weights = [[(random.random() - 0.5) * 0.02 for _ in range(vocab_size)] for _ in range(vocab_size)]
+logs = [
+    f"Managed Agent sandbox started experiment {experiment_id}.",
+    f"Loaded {len(raw_text)} characters and {len(pairs)} bigram training pairs.",
+    f"Vocabulary size {vocab_size}; epochs={epochs}; batchSize={batch_size}; learningRate={learning_rate}."
+]
+
+def softmax(logits):
+    max_logit = max(logits)
+    exps = [math.exp(value - max_logit) for value in logits]
+    total = sum(exps) or 1e-12
+    return [value / total for value in exps]
+
+def eval_loss(eval_pairs):
+    total = 0.0
+    for x_idx, y_idx in eval_pairs:
+        probs = softmax(weights[x_idx])
+        total += -math.log(max(probs[y_idx], 1e-15))
+    return total / max(1, len(eval_pairs))
+
+for epoch in range(1, epochs + 1):
+    random.shuffle(train_pairs)
+    for batch_start in range(0, len(train_pairs), batch_size):
+        batch = train_pairs[batch_start:batch_start + batch_size]
+        gradients = [[0.0 for _ in range(vocab_size)] for _ in range(vocab_size)]
+        for x_idx, y_idx in batch:
+            probs = softmax(weights[x_idx])
+            for out_idx in range(vocab_size):
+                target = 1.0 if out_idx == y_idx else 0.0
+                gradients[x_idx][out_idx] += probs[out_idx] - target
+        scale = 1.0 / max(1, len(batch))
+        for row_idx in range(vocab_size):
+            for col_idx in range(vocab_size):
+                grad = gradients[row_idx][col_idx] * scale + regularization * weights[row_idx][col_idx]
+                weights[row_idx][col_idx] -= learning_rate * grad
+    validation_loss = eval_loss(val_pairs)
+    logs.append(f"Epoch {epoch}/{epochs} validation loss {validation_loss:.4f}; bits/char {validation_loss / math.log(2):.3f}.")
+
+final_val_loss = eval_loss(val_pairs)
+runtime_ms = max(1, int((time.time() - start) * 1000))
+metrics = {
+    "valLoss": round(final_val_loss, 4),
+    "bitsPerCharacter": round(final_val_loss / math.log(2), 3),
+    "paramCount": vocab_size * vocab_size,
+    "runtimeMs": runtime_ms
+}
+artifact_config = dict(config)
+artifact_config.update({
+    "experimentId": experiment_id,
+    "hypothesis": hypothesis,
+    "modelType": "remote_char_bigram",
+    "vocabSize": vocab_size
+})
+notes = "\\n".join([
+    f"# {experiment_id}",
+    "",
+    f"Hypothesis: {hypothesis}",
+    "",
+    "The Gemini Managed Agent executed a deterministic CPU char-bigram training program in its remote sandbox.",
+    f"Final validation loss: {metrics['valLoss']}; bits per character: {metrics['bitsPerCharacter']}."
+])
+model_card = "\\n".join([
+    f"# TinyLM Managed Agent Result: {experiment_id}",
+    "",
+    f"- Hypothesis: {hypothesis}",
+    f"- Parameters: {metrics['paramCount']}",
+    f"- Runtime: {metrics['runtimeMs']} ms",
+    f"- Validation loss: {metrics['valLoss']}"
+])
+checkpoint = {
+    "vocab": vocab,
+    "charToIndex": char_to_index,
+    "weights": weights
+}
+logs.append("Training code executed; artifact bundle emitted from remote sandbox.")
+print(json.dumps({
+    "config": artifact_config,
+    "metrics": metrics,
+    "notes": notes,
+    "trainLog": "\\n".join(logs),
+    "modelCard": model_card,
+    "checkpoint": checkpoint
+}, indent=2))
+`;
+}
+
+function logInfo(functionName: string, params: Record<string, unknown>, message: string) {
+  console.log(`[INFO] [${new Date().toISOString()}] ${functionName} ${JSON.stringify(params)} ${message}`);
+}
+
 export async function createManagedAgent(
   id: string,
   name: string,
   role: string,
   systemInstruction: string
 ): Promise<ManagedAgentSpec> {
-  const cleanId = id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 60);
-  const params = { id: cleanId, name, role, systemInstructionLength: systemInstruction.length };
-  logInfo("createManagedAgent", params, "Commencing provision of specialized researcher");
+  const cleanId = cleanAgentId(id);
+  const existing = managedAgentsRegistry.get(cleanId);
+  if (existing?.createdOnManagedAgent && existing.status === "active") {
+    return existing;
+  }
 
   const spec: ManagedAgentSpec = {
     id: cleanId,
     name,
     role,
     systemInstruction,
-    status: "provisioning"
+    status: "provisioning",
+    createdOnManagedAgent: false,
+    createdOnCloud: false
   };
 
-  const ai = getAiClient();
-  try {
-    const key = process.env.GEMINI_API_KEY;
-    if (!key || key.includes("MY_GEMINI_API_KEY")) {
-      throw new Error("Local environment has placeholder or empty API Key.");
-    }
+  if (!hasUsableGeminiKey()) {
+    spec.status = "unavailable";
+    spec.errorDetails = "GEMINI_API_KEY is not configured. Using local fallback workers.";
+    managedAgentsRegistry.set(cleanId, spec);
+    return spec;
+  }
 
-    // Attempt actual Google GenAI Managed Agents SDK provisioning
-    const response = await (ai as any).agents.create({
+  try {
+    const ai = getAiClient();
+    await (ai as any).agents.create({
       id: cleanId,
-      description: `TinyLM Swarm Researcher specialize in: ${role}`,
-      system_instruction: systemInstruction
+      base_agent: ANTIGRAVITY_AGENT_ID,
+      system_instruction: systemInstruction,
+      tools: [{ type: "code_execution" }],
+      base_environment: {
+        type: "remote",
+        sources: [
+          {
+            type: "inline",
+            target: ".agents/AGENTS.md",
+            content: "You execute TinyLM experiments. Run code in the sandbox, write config.json, metrics.json, notes.md, train.log, and return an artifact bundle."
+          }
+        ]
+      }
     });
 
     spec.status = "active";
+    spec.createdOnManagedAgent = true;
     spec.createdOnCloud = true;
-    logGenAiCall("ai.agents.create", cleanId, JSON.stringify(params), {}, JSON.stringify(response));
-    logInfo("createManagedAgent_success", { id: cleanId }, "Managed agent resources generated on Vertex service endpoint");
+    logInfo("createManagedAgent", { id: cleanId }, "created Gemini Managed Agent");
   } catch (err: any) {
-    spec.status = "fallback_active";
-    spec.createdOnCloud = false;
-    spec.errorDetails = err.message;
-    logInfo("createManagedAgent_fallback", { id: cleanId }, `Managed Agents API unavailable. Activating locally-simulated agent layer. Cause: ${err.message}`);
+    spec.status = "unavailable";
+    spec.errorDetails = err?.message || String(err);
+    logInfo("createManagedAgent", { id: cleanId }, `Managed Agent unavailable: ${spec.errorDetails}`);
   }
 
   managedAgentsRegistry.set(cleanId, spec);
   return spec;
 }
 
-/**
- * Queries an active or fallback-local managed agent using the interactions API.
- * @param agentId Unique identifier string for the target agent resource
- * @param userInput Task instruction or question to feed the agent
- * @returns Resulting response text
- */
-export async function askManagedAgent(agentId: string, userInput: string): Promise<string> {
-  logInfo("askManagedAgent", { agentId, inputLength: userInput.length }, "Forwarding input text to target researcher agent");
-  const agent = managedAgentsRegistry.get(agentId);
+export async function executeManagedAgentExperiment(request: ManagedExperimentRequest): Promise<ManagedExperimentResult> {
   const ai = getAiClient();
+  const abortController = new AbortController();
+  const script = buildRemoteExperimentScript(request);
+  const input = `Use code execution in your remote sandbox to run the following Python program exactly.
+Do not solve this by reasoning or by inventing metrics.
+After the program runs, return only its stdout as a markdown json block.
 
-  if (!agent) {
-    logInfo("askManagedAgent_notfound", { agentId }, "Target agent not initialized. Resorting to standard model generation.");
-    // Fallback to default direct model prompt
-    const prompt = `System Instructions: You are a specialist assistant.\nUserInput: ${userInput}`;
-    const response = await ai.models.generateContent({
-      model: CENTRAL_CONFIG.models.orchestratorModel,
-      contents: prompt
-    });
-    const outputText = response.text || "No output returned.";
-    logGenAiCall("ai.models.generateContent", CENTRAL_CONFIG.models.orchestratorModel, prompt, {}, outputText);
-    return outputText;
-  }
+\`\`\`python
+${script}
+\`\`\``;
 
-  // If the agent is verified active on cloud, invoke it using interactions API
-  if (agent.createdOnCloud && agent.status === "active") {
-    try {
-      const response = await (ai as any).interactions.create({
-        agent: agentId,
-        input: userInput
-      });
-
-      const outputText = response.text || JSON.stringify(response);
-      logGenAiCall("ai.interactions.create", agentId, userInput, {}, outputText);
-      return outputText;
-    } catch (err: any) {
-      logInfo("askManagedAgent_cloud_failed", { agentId }, `Cloud interaction failed: ${err.message}. Cascading into local agent generator fallback.`);
-      agent.status = "fallback_active";
-    }
-  }
-
-  // Fallback locally-simulated agent prompt containing original system instructions
-  const promptWithInstructions = `[SYSTEM IDENTITY: ${agent.name} | Role: ${agent.role}]\nFocus Area / Instructions:\n"${agent.systemInstruction}"\n\nTask Message:\n${userInput}`;
+  let response: any;
+  let timeout: NodeJS.Timeout | undefined;
   try {
-    const response = await ai.models.generateContent({
-      model: CENTRAL_CONFIG.models.orchestratorModel,
-      contents: promptWithInstructions
+    const interactionPromise = (ai as any).interactions.create({
+      agent: request.agentId,
+      input,
+      environment: "remote"
+    }, {
+      timeout: request.timeoutMs,
+      maxRetries: 0,
+      signal: abortController.signal
     });
-    const outputText = response.text || "No response.";
-    logGenAiCall("ai.models.generateContent", `${CENTRAL_CONFIG.models.orchestratorModel} (Local Managed Agent Fallback)`, promptWithInstructions, {}, outputText);
-    return outputText;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => {
+        abortController.abort();
+        reject(new Error(`Managed Agent interaction exceeded ${request.timeoutMs}ms before returning artifacts.`));
+      }, request.timeoutMs);
+    });
+
+    response = await Promise.race([interactionPromise, timeoutPromise]);
   } catch (err: any) {
-    logInfo("askManagedAgent_double_failed", { agentId }, `Fallback query crashed: ${err.message}`);
-    return `[Agent Error] ${agent.name} was unable to process this request.`;
+    if (abortController.signal.aborted) {
+      throw new Error(`Managed Agent interaction exceeded ${request.timeoutMs}ms before returning artifacts.`);
+    }
+    throw err;
+  } finally {
+    if (timeout) clearTimeout(timeout);
   }
+
+  const text = response.output_text || response.text || JSON.stringify(response);
+  const parsed = extractJsonObject(text);
+
+  if (!parsed.metrics || typeof parsed.metrics.valLoss !== "number") {
+    throw new Error("Managed Agent artifact bundle did not include numeric metrics.");
+  }
+
+  return {
+    config: parsed.config || request.config,
+    metrics: parsed.metrics,
+    notes: String(parsed.notes || ""),
+    trainLog: String(parsed.trainLog || ""),
+    modelCard: parsed.modelCard ? String(parsed.modelCard) : undefined,
+    checkpoint: parsed.checkpoint
+  };
 }
 
-/**
- * Provisions a complete fleet of researchers corresponding to the user-supplied constraints.
- * @param specialists Array of proposed specialist templates
- * @returns Array of registered managed agent credentials
- */
 export async function initializeSpecialistFleet(specialists: any[]): Promise<ManagedAgentSpec[]> {
-  logInfo("initializeSpecialistFleet", { count: specialists.length }, "Provisioning complete fleet of ML researchers");
   const fleet: ManagedAgentSpec[] = [];
-
   for (const item of specialists) {
     const cleanId = `agent-${item.name.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${Date.now().toString().slice(-4)}`;
-    
-    const specInstruction = `You are the specialist agent ${item.name} playing the scientific role of ${item.role}.
-Your current thesis / research hypothesis is:
-"${item.hypothesis}"
-
-Your mission is to analyze results, review character bigram loss logs, and advise on modifications to parameters.
-Keep all hyperparameter recommendations within these boundaries:
-Layers: 1 to 4
-Heads: 1 to 8
-EmbedDim: 8 to 64
-LearningRate: 0.001 to 0.5
-BatchSize: 8 to 64
-Epochs: 2 to 6
-
-${item.notes || ""}`;
-
-    const spec = await createManagedAgent(cleanId, item.name, item.role, specInstruction);
+    const systemInstruction = `You are ${item.name}, a TinyLM experiment worker focused on ${item.role}. Your hypothesis is: ${item.hypothesis}`;
+    const spec = await createManagedAgent(cleanId, item.name, item.role, systemInstruction);
     fleet.push(spec);
   }
-
   return fleet;
 }
 
-/**
- * Returns all currently registered managed agents' state vectors for tracing or debugging UI telemetry.
- * @returns Array of existing ManagedAgentSpecs
- */
 export function getRegisteredAgents(): ManagedAgentSpec[] {
-  logInfo("getRegisteredAgents", {}, "Extracting managed agents dictionary");
   return Array.from(managedAgentsRegistry.values());
 }
 
-/**
- * Clears the registry of managed agents.
- */
 export function clearAgentsRegistry(): void {
-  logInfo("clearAgentsRegistry", {}, "Wiping registered agents list");
   managedAgentsRegistry.clear();
-}
-
-/**
- * Simple self-test runner to satisfy Additional User Instruction #7 (ways to test scripts without altering data).
- * Invoked by executing this script directly.
- */
-export async function runModuleDiagnostics(): Promise<void> {
-  console.log("=== STARTING MANAGED_AGENTS MODULE DIAGNOSTICS ===");
-  const testAgent = await createManagedAgent(
-    "diagnostic-tester",
-    "Dr. Integrity-Checker",
-    "Functional Debugging",
-    "Formulate responsive test indicators with extreme clarity"
-  );
-  
-  console.log("Diagnostic Provision Outcomes:", JSON.stringify(testAgent));
-  const response = await askManagedAgent("diagnostic-tester", "Describe the value of test routines");
-  console.log("Diagnostic Invocation Output snippet:", response.slice(0, 150));
-  console.log("=== DIAGNOSTICS COMPLETE ===");
-}
-
-// Automatically execute diagnostic if run under command line shell directly
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1])) {
-  runModuleDiagnostics().catch(console.error);
 }

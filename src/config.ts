@@ -7,7 +7,7 @@
  * Use Cases:
  * 1. Read the correct Gemini model names for backend API orchestration.
  * 2. Configure scoring weights for the tiny-model experiments.
- * 3. Retrieve baseline datasets or training presets for the simulation engine.
+ * 3. Retrieve baseline datasets and training presets for fallback workers.
  *
  * All parameters are configured using typed constants to enforce safety across
  * client and server modules.
@@ -70,10 +70,8 @@ export const CENTRAL_CONFIG = {
     }
   ] as TrainingDataset[],
 
-  // Preset mock behaviors or configurations for demo fallback
-  simulation: {
-    simulatedTrainingDelayMs: 2000, // How fast the Simulated Sandbox runs training steps
-    simulatedMaxAgentsCount: 6
+  localFallback: {
+    maxAgentsCount: 8
   }
 };
 

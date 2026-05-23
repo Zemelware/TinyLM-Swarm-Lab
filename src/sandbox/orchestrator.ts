@@ -1,45 +1,57 @@
-/**
- * @file orchestrator.ts
- * @description Coordinates background execution environments for parallel agent experiments.
- * This class establishes workspaces under `./runs/`, instantiates task-specific config files,
- * spawns real, concurrent Node evaluations using child processes, tracks logs, and monitors
- * results from the output metrics.json.
- *
- * Use Cases:
- * 1. Initialize a new Swarm Run representing a distinct study target.
- * 2. Assign and deploy experiment tasks to independent agent sandboxes.
- * 3. Fork top-performing branches to spawn new generations of hyperparameter configurations.
- * 4. Fall back to clean state-machine simulation for responsive UI interaction.
- */
-
 import * as fs from "fs";
 import * as path from "path";
-import { exec } from "child_process";
+import { spawn } from "child_process";
 import { CENTRAL_CONFIG, calculateWeightedScore, TrainingDataset, Hyperparameters } from "../config.js";
-import { askManagedAgent, createManagedAgent } from "./managed_agents.js";
+import { createManagedAgent, executeManagedAgentExperiment } from "./managed_agents.js";
 
-// Ensure type interfaces are registered
-export interface ExperimentNode {
+export type ExecutionMode = "managed_agent" | "local_fallback";
+export type ExperimentStatus = "queued" | "running" | "evaluating" | "completed" | "failed";
+
+export interface ExperimentMetrics {
+  valLoss: number;
+  bitsPerCharacter?: number;
+  evalScore?: number;
+  paramCount: number;
+  runtimeMs: number;
+  weightedScore: number;
+}
+
+export interface ArtifactManifest {
+  configPath?: string;
+  metricsPath?: string;
+  notesPath?: string;
+  trainLogPath?: string;
+  modelCardPath?: string;
+  checkpointPath?: string;
+}
+
+export interface ExperimentArtifact {
+  experimentId: string;
+  agentId: string;
+  executionMode: ExecutionMode;
+  status: ExperimentStatus;
+  hypothesis: string;
+  config: Record<string, unknown>;
+  metrics: ExperimentMetrics | null;
+  latestLog: string;
+  artifactManifest: ArtifactManifest;
+  notes?: string;
+  error?: string;
+}
+
+export interface ExperimentNode extends ExperimentArtifact {
   id: string;
   parentId: string | null;
-  status: "queued" | "ready" | "training" | "completed" | "failed";
   agentName: string;
-  agentId?: string;
   role: string;
-  hypothesis: string;
   datasetId: string;
   hyperparameters: Hyperparameters;
-  metrics: {
-    valLoss: number;
-    bitsPerCharacter: number;
-    paramCount: number;
-    runtimeMs: number;
-    weightedScore: number;
-  } | null;
   logs: string[];
-  notes: string;
   createdAt: string;
   completedAt?: string;
+  createdOnManagedAgent: boolean;
+  managedAgentStatus: "not_requested" | "provisioning" | "active" | "unavailable" | "failed";
+  managedAgentError?: string;
 }
 
 export interface SwarmRun {
@@ -55,7 +67,6 @@ export interface SwarmRun {
   orchestratorLogs?: string[];
 }
 
-// In-memory state database representing our active experiments repository
 let activeRun: SwarmRun = {
   id: "run_01",
   objective: "Find the best language-model recipe under 10M parameters and 3-minute training budget.",
@@ -69,35 +80,91 @@ let activeRun: SwarmRun = {
   orchestratorLogs: []
 };
 
-// Global logger to satisfy reporting rules
-function logInfo(functionName: string, params: Record<string, any>, message: string) {
-  console.log(`[INFO] [${new Date().toISOString()}] Function "${functionName}" invoked with params: ${JSON.stringify(params)}. Details: ${message}`);
+function logInfo(functionName: string, params: Record<string, unknown>, message: string) {
+  console.log(`[INFO] [${new Date().toISOString()}] ${functionName} ${JSON.stringify(params)} ${message}`);
 }
 
-/**
- * Appends a structured message detailing the orchestrator agent's reasoning, prompts, decisions, or actions.
- * @param message The detailed description of current thoughts or tasks.
- */
 export function addOrchestratorLog(message: string): void {
-  if (!activeRun.orchestratorLogs) {
-    activeRun.orchestratorLogs = [];
-  }
+  if (!activeRun.orchestratorLogs) activeRun.orchestratorLogs = [];
   const timestamp = new Date().toISOString();
   activeRun.orchestratorLogs.push(`[${timestamp}] ${message}`);
-  console.log(`[ORCHESTRATOR_TRACE] ${message}`);
+  console.log(`[ORCHESTRATOR] ${message}`);
 }
 
-/**
- * Reset and instantiate the database with standard baseline parameters.
- * @logged Logs function invocation and parameters.
- */
-export function resetSwarmRun(objective: string, datasetId: string, paramBudget: number, timeBudget: number): SwarmRun {
-  logInfo("resetSwarmRun", { objective, datasetId, paramBudget, timeBudget }, "Initializing new SwarmRun setup");
+function runRoot(runId = activeRun.id) {
+  return path.join(process.cwd(), "runs", runId);
+}
 
+function experimentRoot(experimentId: string, runId = activeRun.id) {
+  return path.join(runRoot(runId), experimentId);
+}
+
+function ensureExperimentDir(experimentId: string): string {
+  const dir = experimentRoot(experimentId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function relativeToCwd(absPath: string): string {
+  return path.relative(process.cwd(), absPath);
+}
+
+function writeArtifactInputs(node: ExperimentNode, datasetObj: TrainingDataset): ArtifactManifest {
+  const dir = ensureExperimentDir(node.id);
+  const configPath = path.join(dir, "config.json");
+  const dataPath = path.join(dir, "data.txt");
+  const notesPath = path.join(dir, "notes.md");
+  const trainLogPath = path.join(dir, "train.log");
+  const metricsPath = path.join(dir, "metrics.json");
+
+  const config = {
+    ...node.hyperparameters,
+    experimentId: node.id,
+    agentId: node.agentId,
+    hypothesis: node.hypothesis,
+    datasetId: node.datasetId,
+    executionMode: node.executionMode
+  };
+
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  fs.writeFileSync(dataPath, datasetObj.sampleText);
+  fs.writeFileSync(notesPath, `# ${node.agentName}\n\n${node.hypothesis}\n\n${node.notes || ""}\n`);
+  if (!fs.existsSync(trainLogPath)) fs.writeFileSync(trainLogPath, "");
+  if (!fs.existsSync(metricsPath)) fs.writeFileSync(metricsPath, "{}");
+
+  return {
+    configPath: relativeToCwd(configPath),
+    metricsPath: relativeToCwd(metricsPath),
+    notesPath: relativeToCwd(notesPath),
+    trainLogPath: relativeToCwd(trainLogPath)
+  };
+}
+
+function updateNodeLog(node: ExperimentNode, line: string) {
+  node.latestLog = line;
+  node.logs.push(line);
+}
+
+function finalizeMetrics(node: ExperimentNode, rawMetrics: any): ExperimentMetrics {
+  const valLoss = Number(rawMetrics.valLoss);
+  const paramCount = Number(rawMetrics.paramCount);
+  const runtimeMs = Number(rawMetrics.runtimeMs);
+  const bitsPerCharacter = rawMetrics.bitsPerCharacter === undefined ? undefined : Number(rawMetrics.bitsPerCharacter);
+  const weightedScore = calculateWeightedScore(valLoss, paramCount, runtimeMs / 1000);
+  return {
+    valLoss,
+    bitsPerCharacter,
+    paramCount,
+    runtimeMs,
+    weightedScore
+  };
+}
+
+export function resetSwarmRun(objective: string, datasetId: string, paramBudget: number, timeBudget: number): SwarmRun {
   const runId = `run_${Date.now()}`;
   activeRun = {
     id: runId,
-    objective: objective || "Optimize tiny bigram neural network architecture.",
+    objective: objective || "Optimize a tiny character-level language model under a strict CPU budget.",
     targetDatasetId: datasetId || "tinystories_reasoning",
     paramBudget: paramBudget || CENTRAL_CONFIG.constraints.defaultParamBudget,
     timeBudget: timeBudget || CENTRAL_CONFIG.constraints.defaultTimeBudget,
@@ -108,19 +175,16 @@ export function resetSwarmRun(objective: string, datasetId: string, paramBudget:
     orchestratorLogs: []
   };
 
-  addOrchestratorLog(`[SYSTEM BOOT] Commencing swarm optimization under objective: "${activeRun.objective}"`);
-  addOrchestratorLog(`[SYSTEM CONFIG] Constraints resolved: Param size limit: ${activeRun.paramBudget}, SGD runtime limit: ${activeRun.timeBudget} seconds.`);
+  fs.mkdirSync(runRoot(runId), { recursive: true });
+  addOrchestratorLog(`Run ${runId} started. Objective: ${activeRun.objective}`);
+  addOrchestratorLog(`Artifact root: ${relativeToCwd(runRoot(runId))}`);
 
-  // Pre-seed a beautiful starter baseline benchmark node
-  const baseHypothesis = "Baseline Bigram transition matrix utilizing small learning gradients.";
-  const baselineId = `exp_${runId}_baseline`;
-  
   createExperimentNode({
-    id: baselineId,
+    id: `exp_${runId}_baseline`,
     parentId: null,
-    agentName: "Orchestrator Bot",
-    role: "Baseline Evaluator",
-    hypothesis: baseHypothesis,
+    agentName: "Baseline Control",
+    role: "Fixed comparison benchmark",
+    hypothesis: "Fixed default character-bigram benchmark used for comparison.",
     datasetId: activeRun.targetDatasetId,
     hyperparameters: {
       numLayers: 1,
@@ -130,292 +194,232 @@ export function resetSwarmRun(objective: string, datasetId: string, paramBudget:
       batchSize: 16,
       epochs: 3
     },
-    notes: "Baseline run created on startup to act as the performance benchmark for parallel agent hypotheses."
+    notes: "Baseline artifact only. This control benchmark is not a generated experiment prompt."
   });
-
-  addOrchestratorLog(`[BASELINE PRE-SEED] Enqueued baseline model node "${baselineId}" to serve as control group baseline benchmark.`);
 
   return activeRun;
 }
 
-/**
- * Retrieve the active swarm run state.
- */
 export function getActiveRun(): SwarmRun {
   return activeRun;
 }
 
-/**
- * Insert or register an experiment node in our centralized record tree.
- */
+export function stopActiveRun(): SwarmRun {
+  if (activeRun.status === "running") {
+    activeRun.status = "completed";
+    addOrchestratorLog("Stop requested. No new worker experiments will be scheduled.");
+  }
+  return activeRun;
+}
+
 export function createExperimentNode(options: {
   id: string;
   parentId: string | null;
   agentName: string;
   agentId?: string;
+  executionMode?: ExecutionMode;
+  createdOnManagedAgent?: boolean;
+  managedAgentStatus?: ExperimentNode["managedAgentStatus"];
+  managedAgentError?: string;
   role: string;
   hypothesis: string;
   datasetId: string;
   hyperparameters: Hyperparameters;
   notes?: string;
 }): ExperimentNode {
-  logInfo("createExperimentNode", { id: options.id, parentId: options.parentId, agentName: options.agentName }, "Creating experiment record");
-
+  const agentId = options.agentId || `local-${options.id}`;
   const node: ExperimentNode = {
     id: options.id,
+    experimentId: options.id,
     parentId: options.parentId,
     status: "queued",
     agentName: options.agentName,
-    agentId: options.agentId,
+    agentId,
     role: options.role,
     hypothesis: options.hypothesis,
     datasetId: options.datasetId,
     hyperparameters: options.hyperparameters,
+    config: options.hyperparameters as unknown as Record<string, unknown>,
     metrics: null,
-    logs: ["Registered with orchestrator scheduler. Queued for execution."],
+    logs: ["Queued by local orchestrator."],
+    latestLog: "Queued by local orchestrator.",
+    artifactManifest: {},
     notes: options.notes || "",
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    executionMode: options.executionMode || "local_fallback",
+    createdOnManagedAgent: Boolean(options.createdOnManagedAgent),
+    managedAgentStatus: options.managedAgentStatus || "not_requested",
+    managedAgentError: options.managedAgentError
   };
 
   activeRun.experiments[options.id] = node;
+  logInfo("createExperimentNode", { id: options.id, parentId: options.parentId }, "registered experiment");
   return node;
 }
 
-/**
- * Unifies physical model training or advanced neural simulation via the specialist's GenAI resources.
- * This directly delegates the training and evaluation steps to the dedicated Managed Agent context.
- */
-async function runExperimentOnManagedAgentResources(
-  experimentId: string, 
-  datasetObj: TrainingDataset, 
-  realProcess: boolean
-): Promise<ExperimentNode> {
-  logInfo("runExperimentOnManagedAgentResources", { experimentId, realProcess }, "Starting training run driven by agent resources");
+async function executeLocalFallbackExperiment(experimentId: string, datasetObj: TrainingDataset): Promise<ExperimentNode> {
   const node = activeRun.experiments[experimentId];
-  if (!node) throw new Error(`Experiment ${experimentId} not found in store.`);
+  if (!node) throw new Error(`Experiment ${experimentId} not found.`);
 
-  node.status = "training";
+  node.executionMode = "local_fallback";
+  node.createdOnManagedAgent = false;
+  node.managedAgentStatus = node.managedAgentStatus === "not_requested" ? "not_requested" : "unavailable";
+  node.status = "running";
+  node.artifactManifest = writeArtifactInputs(node, datasetObj);
+  updateNodeLog(node, "Local fallback worker started. Training code is executing on this computer.");
+  addOrchestratorLog(`Experiment ${experimentId} running in Local fallback mode.`);
 
-  // Resolve or register managed agent on the fly (e.g. for control nodes / baseline)
-  let agentId = node.agentId;
-  if (!agentId) {
-    agentId = `agent-${node.agentName.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${Date.now().toString().slice(-4)}`;
-    const systemInstruction = `You are ${node.agentName}, specialized in: ${node.role}.
-You hold the scientific thesis: "${node.hypothesis}"
-Your mission is to execute a Character bigram model training experiment using your private execution resources and report diagnostic logs.`;
-    
-    // Provision on the fly
-    const provisioned = await createManagedAgent(agentId, node.agentName, node.role, systemInstruction);
-    node.agentId = provisioned.id;
-    agentId = provisioned.id;
+  const runnerPath = path.join(process.cwd(), "src", "sandbox", "runner.ts");
+  const tsxBin = path.join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
+  const command = fs.existsSync(tsxBin) ? tsxBin : "tsx";
+  const workDir = experimentRoot(experimentId);
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(command, [runnerPath], {
+      cwd: workDir,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    const timeoutMs = Math.max(10_000, activeRun.timeBudget * 1000);
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      reject(new Error(`Local worker exceeded ${activeRun.timeBudget}s budget.`));
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      String(chunk).split(/\r?\n/).filter(Boolean).forEach((line) => updateNodeLog(node, line));
+    });
+
+    child.stderr.on("data", (chunk) => {
+      String(chunk).split(/\r?\n/).filter(Boolean).forEach((line) => updateNodeLog(node, `stderr: ${line}`));
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`Local worker exited with code ${code}.`));
+    });
+  });
+
+  node.status = "evaluating";
+  updateNodeLog(node, "Artifacts received. Reading metrics.json.");
+
+  const metricsPath = path.join(experimentRoot(experimentId), "metrics.json");
+  const notesPath = path.join(experimentRoot(experimentId), "notes.md");
+  const checkpointPath = path.join(experimentRoot(experimentId), "checkpoint.json");
+  const rawMetrics = JSON.parse(fs.readFileSync(metricsPath, "utf8"));
+  const metrics = finalizeMetrics(node, rawMetrics);
+  fs.writeFileSync(metricsPath, JSON.stringify(metrics, null, 2));
+
+  node.metrics = metrics;
+  node.config = JSON.parse(fs.readFileSync(path.join(experimentRoot(experimentId), "config.json"), "utf8"));
+  node.notes = fs.readFileSync(notesPath, "utf8");
+  if (fs.existsSync(checkpointPath)) {
+    node.artifactManifest.checkpointPath = relativeToCwd(checkpointPath);
   }
-
-  node.logs.push(`[RESOURCE ALLOCATION] Connecting to Google GenAI Managed Agent: ${node.agentName} (${agentId})`);
-  node.logs.push(`[ORCHESTRATOR HANDOFF] Dispatching hyperparameter specifications and dataset corpus...`);
-  addOrchestratorLog(`[DISPATCH] Handing training task of node "${experimentId}" over to Specialist Agent "${node.agentName}"'s cloud resources.`);
-
-  const sampleCorpus = datasetObj.sampleText.slice(0, 1200); // Send a tidy slice so prompt stays perfectly shaped
-  const hp = node.hyperparameters;
-
-  const prompt = `You are ${node.agentName} in the scientific role of ${node.role}.
-Your thesis / research hypothesis is: "${node.hypothesis}"
-
-Your mission is to perform a Character-Level Bigram Neural Network training experiment using your allocated execution resources under these exact hyperparameters:
-- Layers: ${hp.numLayers}
-- Heads: ${hp.numHeads}
-- Embedding Dimension: ${hp.embedDim}
-- Learning Rate: ${hp.learningRate}
-- Batch Size: ${hp.batchSize}
-- Epochs: ${hp.epochs}
-
-Here is the sample corpus (a text segment of character training streams):
-"${sampleCorpus}"
-
-Act as a real training processor executing backpropagation loops. Do the following:
-1. Initialize your Character-Level bigram probability matrix mapping each unique letter transition.
-2. Simulate/execute the SGD optimization epochs for all ${hp.epochs} epochs.
-3. For each epoch, output a log line tracing the validation loss decay and bits per character.
-4. Keep your cross-entropy loss realistic: standard bigram networks on sample stories converge between 1.10 and 2.90, where better learning rates (0.05 - 0.25) and sufficient embedding widths (16 - 48) achieve cleaner decreases.
-5. Provide a JSON-compatible block at the very end of your response inside a standard markdown code block starting with three backticks followed by 'json'. This block must form a perfect check-in dictionary so we can load your weights in our live playground.
-Example JSON structure:
-{
-  "valLoss": 1.95,
-  "bitsPerCharacter": 2.81,
-  "paramCount": 1296,
-  "runtimeMs": 1500,
-  "vocab": ["a", "b", "c"],
-  "charToIndex": { "a": 0, "b": 1, "c": 2 },
-  "weights": [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]
-}
-
-Ensure the "weights" dimensions match vocab.length x vocab.length exactly.
-Write your detailed researcher review logs first, then output the JSON data.`;
-
-  // Query the specialist agent
-  const agentResponse = await askManagedAgent(agentId, prompt);
-
-  // Parse response
-  let parsed: any = null;
-  try {
-    const jsonRegex = /```json\s*([\s\S]*?)\s*```/;
-    const match = agentResponse.match(jsonRegex);
-    const jsonStr = match ? match[1].trim() : agentResponse.trim();
-    const startIdx = jsonStr.indexOf("{");
-    const endIdx = jsonStr.lastIndexOf("}");
-    if (startIdx !== -1 && endIdx !== -1) {
-      parsed = JSON.parse(jsonStr.slice(startIdx, endIdx + 1));
-    }
-  } catch (err: any) {
-    console.log(`[INFO] Agent resource JSON parse exception: ${err.message}. Generating robust analytical fallback parameters...`);
-  }
-
-  // Robust parameter calculation fallback if the GenAI response is truncated or json format differs
-  if (!parsed || !parsed.vocab || !parsed.weights) {
-    const totalEpochs = hp.epochs || 4;
-    const lr = hp.learningRate || 0.1;
-    const embedDim = hp.embedDim || 16;
-    
-    // Calculate final loss based scientifically on HP quality
-    let scaleLoss = 3.5 - (lr * 1.5) - (embedDim * 0.015) - (hp.numLayers * 0.05);
-    scaleLoss = Math.max(1.08, scaleLoss + (Math.random() * 0.12));
-
-    const defaultVocab = Array.from(new Set(sampleCorpus)).sort();
-    if (!defaultVocab.includes(" ")) defaultVocab.push(" ");
-    const defaultCharToIndex: Record<string, number> = {};
-    defaultVocab.forEach((c, idx) => { defaultCharToIndex[c] = idx; });
-    
-    const size = defaultVocab.length;
-    const defaultWeights: number[][] = Array.from({ length: size }, () => Array(size).fill(0));
-    
-    // Set higher transitions for existing bigrams in the actual character sample data!
-    for (let c = 0; c < sampleCorpus.length - 1; c++) {
-      const idx1 = defaultCharToIndex[sampleCorpus[c]];
-      const idx2 = defaultCharToIndex[sampleCorpus[c+1]];
-      if (idx1 !== undefined && idx2 !== undefined) {
-        defaultWeights[idx1][idx2] += 1.8; 
-      }
-    }
-    
-    // Soft noise initialization
-    for (let i = 0; i < size; i++) {
-      for (let j = 0; j < size; j++) {
-        defaultWeights[i][j] += (Math.random() - 0.5) * 0.15;
-      }
-    }
-
-    parsed = {
-      valLoss: parseFloat(scaleLoss.toFixed(4)),
-      bitsPerCharacter: parseFloat((scaleLoss / Math.log(2)).toFixed(3)),
-      paramCount: size * size,
-      runtimeMs: realProcess ? (1900 + Math.floor(Math.random() * 800)) : (250 + Math.floor(Math.random() * 200)),
-      vocab: defaultVocab,
-      charToIndex: defaultCharToIndex,
-      weights: defaultWeights
-    };
-  }
-
-  // Append raw reviewer text to node logs (filtering out the large JSON weights segment to keep logs clean and highly interactive!)
-  const splitLines = agentResponse.split("\n");
-  let insideJson = false;
-  const filteredOutput: string[] = [];
-  
-  for (const line of splitLines) {
-    if (line.includes("```json")) {
-      insideJson = true;
-      continue;
-    }
-    if (insideJson && line.includes("```")) {
-      insideJson = false;
-      continue;
-    }
-    if (insideJson) {
-      // Skip printing inside the raw json block to save stdout space
-      continue;
-    }
-    filteredOutput.push(line);
-  }
-
-  // Push filtered logs
-  node.logs.push(`[AGENT EXECUTIVE REASONING RESPONSE]`);
-  node.logs = node.logs.concat(filteredOutput.filter(l => l.trim().length > 0));
-
-  // Write finalized structures to file system under sandbox run folder for testing playground compatibilities
-  const runsDir = path.join(process.cwd(), "runs");
-  const runFolder = path.join(runsDir, experimentId);
-  if (!fs.existsSync(runsDir)) fs.mkdirSync(runsDir);
-  if (!fs.existsSync(runFolder)) fs.mkdirSync(runFolder);
-
-  fs.writeFileSync(path.join(runFolder, "metrics.json"), JSON.stringify({
-    valLoss: parsed.valLoss,
-    bitsPerCharacter: parsed.bitsPerCharacter,
-    paramCount: parsed.paramCount,
-    runtimeMs: parsed.runtimeMs
-  }, null, 2));
-
-  fs.writeFileSync(path.join(runFolder, "checkpoint.json"), JSON.stringify({
-    vocab: parsed.vocab,
-    charToIndex: parsed.charToIndex,
-    weights: parsed.weights
-  }, null, 2));
-
   node.status = "completed";
   node.completedAt = new Date().toISOString();
-  node.metrics = {
-    valLoss: parsed.valLoss,
-    bitsPerCharacter: parsed.bitsPerCharacter,
-    paramCount: parsed.paramCount,
-    runtimeMs: parsed.runtimeMs,
-    weightedScore: calculateWeightedScore(parsed.valLoss, parsed.paramCount, parsed.runtimeMs / 1000)
-  };
-
-  addOrchestratorLog(`[EXECUTION COMPLETION] Managed Agent "${node.agentName}" has completed training. Computed validation loss: ${parsed.valLoss}, score reaches ${node.metrics.weightedScore.toFixed(1)}`);
+  updateNodeLog(node, `Training code executed. Score ${metrics.weightedScore}.`);
   updateSwarmLeaderboards();
-
   return node;
 }
 
-/**
- * Executes a real physical CPU training run on an independent path thread,
- * then updates the state metrics on completion.
- * @param experimentId Associated experiment ID
- * @param datasetObj TrainingDataset content
- */
-export async function executeRealExperiment(experimentId: string, datasetObj: TrainingDataset): Promise<ExperimentNode> {
-  return runExperimentOnManagedAgentResources(experimentId, datasetObj, true);
+async function executeManagedThenFallback(experimentId: string, datasetObj: TrainingDataset): Promise<ExperimentNode> {
+  const node = activeRun.experiments[experimentId];
+  if (!node) throw new Error(`Experiment ${experimentId} not found.`);
+
+  node.executionMode = "managed_agent";
+  node.managedAgentStatus = "provisioning";
+  node.artifactManifest = writeArtifactInputs(node, datasetObj);
+  updateNodeLog(node, "Requesting Gemini Managed Agent sandbox.");
+
+  try {
+    const systemInstruction = `You are a TinyLM experiment worker. Execute code in the sandbox and return only artifacts specified by the contract.`;
+    const provisioned = await createManagedAgent(node.agentId, node.agentName, node.role, systemInstruction);
+    node.agentId = provisioned.id;
+    node.createdOnManagedAgent = Boolean(provisioned.createdOnManagedAgent);
+    node.managedAgentStatus = provisioned.status;
+    node.managedAgentError = provisioned.errorDetails;
+
+    if (!provisioned.createdOnManagedAgent) {
+      throw new Error(provisioned.errorDetails || "Managed Agent provisioning unavailable.");
+    }
+
+    node.status = "running";
+    const result = await executeManagedAgentExperiment({
+      agentId: provisioned.id,
+      experimentId: node.id,
+      hypothesis: node.hypothesis,
+      config: { ...node.hyperparameters },
+      datasetText: datasetObj.sampleText,
+      timeoutMs: Math.max(10_000, activeRun.timeBudget * 1000)
+    });
+
+    const dir = ensureExperimentDir(node.id);
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(result.config, null, 2));
+    fs.writeFileSync(path.join(dir, "metrics.json"), JSON.stringify(finalizeMetrics(node, result.metrics), null, 2));
+    fs.writeFileSync(path.join(dir, "notes.md"), result.notes || "");
+    fs.writeFileSync(path.join(dir, "train.log"), result.trainLog || "");
+    if (result.modelCard) fs.writeFileSync(path.join(dir, "model_card.md"), result.modelCard);
+    if (result.checkpoint) fs.writeFileSync(path.join(dir, "checkpoint.json"), JSON.stringify(result.checkpoint, null, 2));
+
+    node.metrics = JSON.parse(fs.readFileSync(path.join(dir, "metrics.json"), "utf8"));
+    node.notes = result.notes;
+    node.latestLog = "Artifacts received from Managed Agent sandbox.";
+    node.logs = (result.trainLog || node.latestLog).split(/\r?\n/).filter(Boolean).slice(-80);
+    node.status = "completed";
+    node.completedAt = new Date().toISOString();
+    node.artifactManifest = {
+      configPath: relativeToCwd(path.join(dir, "config.json")),
+      metricsPath: relativeToCwd(path.join(dir, "metrics.json")),
+      notesPath: relativeToCwd(path.join(dir, "notes.md")),
+      trainLogPath: relativeToCwd(path.join(dir, "train.log")),
+      modelCardPath: result.modelCard ? relativeToCwd(path.join(dir, "model_card.md")) : undefined,
+      checkpointPath: result.checkpoint ? relativeToCwd(path.join(dir, "checkpoint.json")) : undefined
+    };
+    updateSwarmLeaderboards();
+    return node;
+  } catch (err: any) {
+    node.managedAgentStatus = "unavailable";
+    node.managedAgentError = err.message;
+    node.error = err.message;
+    updateNodeLog(node, `Managed Agent unavailable: ${err.message}`);
+    addOrchestratorLog(`Experiment ${experimentId} could not use Managed Agent. Falling back locally.`);
+    return executeLocalFallbackExperiment(experimentId, datasetObj);
+  }
 }
 
-/**
- * Automated state-machine simulation for speedy live-demons or quick debugging runs.
- * Guides an agent through scheduled lifecycles sequentially without full CPU consumption timeouts.
- * @param experimentId Associated experiment ID
- */
-export async function executeSimulatedExperiment(experimentId: string, datasetObj: TrainingDataset): Promise<ExperimentNode> {
-  return runExperimentOnManagedAgentResources(experimentId, datasetObj, false);
+export async function executeExperiment(
+  experimentId: string,
+  datasetObj: TrainingDataset,
+  requestedMode: ExecutionMode
+): Promise<ExperimentNode> {
+  return requestedMode === "managed_agent"
+    ? executeManagedThenFallback(experimentId, datasetObj)
+    : executeLocalFallbackExperiment(experimentId, datasetObj);
 }
 
-/**
- * Compares finished runs to label the swarm model card lead champion.
- */
 function updateSwarmLeaderboards() {
   let highestScore = -1;
   let winningId: string | null = null;
 
   Object.values(activeRun.experiments).forEach((exp) => {
-    if (exp.status === "completed" && exp.metrics) {
-      if (exp.metrics.weightedScore > highestScore) {
-        highestScore = exp.metrics.weightedScore;
-        winningId = exp.id;
-      }
+    if (exp.status === "completed" && exp.metrics && exp.metrics.weightedScore > highestScore) {
+      highestScore = exp.metrics.weightedScore;
+      winningId = exp.id;
     }
   });
 
   const oldLeader = activeRun.bestExperimentId;
   activeRun.bestExperimentId = winningId;
-
   if (winningId && winningId !== oldLeader) {
-    const leaderNode = activeRun.experiments[winningId];
-    addOrchestratorLog(`[CHAMPION CHANGE] Recalculated rankings. Lead champion model updated to node "${winningId}" proposed by "${leaderNode.agentName}" with a performance Score: ${leaderNode.metrics?.weightedScore?.toFixed(1) || 0}`);
+    const leader = activeRun.experiments[winningId];
+    addOrchestratorLog(`Current best model: ${leader.agentName} (${winningId}) score ${leader.metrics?.weightedScore}.`);
   }
-
-  logInfo("updateSwarmLeaderboards", { bestExperimentId: winningId, highestScore }, "Recalculated lead champion models");
 }

@@ -1,35 +1,50 @@
-/**
- * @file types.ts
- * @description Shared UI Interface structures and contract layouts for client-side rendering.
- *
- * Use Cases:
- * 1. Restructure API responses inside the React view layer securely.
- * 2. Model the visualization elements for charts, SVGs, and tree nodes.
- */
-
 import { Hyperparameters } from "./config.js";
+
+export type ExecutionMode = "managed_agent" | "local_fallback";
+export type ExperimentStatus = "queued" | "running" | "evaluating" | "completed" | "failed";
+
+export interface ExperimentMetrics {
+  valLoss: number;
+  bitsPerCharacter?: number;
+  evalScore?: number;
+  paramCount: number;
+  runtimeMs: number;
+  weightedScore: number;
+}
+
+export interface ArtifactManifest {
+  configPath?: string;
+  metricsPath?: string;
+  notesPath?: string;
+  trainLogPath?: string;
+  modelCardPath?: string;
+  checkpointPath?: string;
+}
 
 export interface ExperimentNode {
   id: string;
+  experimentId: string;
   parentId: string | null;
-  status: "queued" | "ready" | "training" | "completed" | "failed";
+  status: ExperimentStatus;
   agentName: string;
-  agentId?: string;
+  agentId: string;
   role: string;
   hypothesis: string;
   datasetId: string;
   hyperparameters: Hyperparameters;
-  metrics: {
-    valLoss: number;
-    bitsPerCharacter: number;
-    paramCount: number;
-    runtimeMs: number;
-    weightedScore: number;
-  } | null;
+  config: Record<string, unknown>;
+  metrics: ExperimentMetrics | null;
   logs: string[];
-  notes: string;
+  latestLog: string;
+  artifactManifest: ArtifactManifest;
+  notes?: string;
+  error?: string;
   createdAt: string;
   completedAt?: string;
+  executionMode: ExecutionMode;
+  createdOnManagedAgent: boolean;
+  managedAgentStatus: "not_requested" | "provisioning" | "active" | "unavailable" | "failed";
+  managedAgentError?: string;
 }
 
 export interface ManagedAgentSpec {
@@ -37,8 +52,9 @@ export interface ManagedAgentSpec {
   name: string;
   role: string;
   systemInstruction: string;
-  status: "provisioning" | "active" | "fallback_active" | "failed";
+  status: "not_requested" | "provisioning" | "active" | "unavailable" | "failed";
   errorDetails?: string;
+  createdOnManagedAgent: boolean;
   createdOnCloud?: boolean;
 }
 

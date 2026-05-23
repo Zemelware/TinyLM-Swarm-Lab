@@ -196,7 +196,7 @@ export const ExperimentTree: React.FC<ExperimentTreeProps> = ({
               let colorStroke = "#d4d4d8";
               let animationClass = "";
 
-              if (node.status === "training") {
+              if (node.status === "running" || node.status === "evaluating") {
                 colorStroke = "#f59e0b";
                 animationClass = "animate-pulse";
               } else if (node.status === "completed") {

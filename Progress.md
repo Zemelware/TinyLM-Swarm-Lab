@@ -1,48 +1,30 @@
-# TinyLM Swarm Lab Progress Tracker
+# TinyLM Swarm Lab Progress
 
-## Implementation Status Dashboard
+## Current Status
 
-| Goal / Requirement | Status | Description / Notes |
+| Area | Status | Notes |
 | :--- | :---: | :--- |
-| **Project Setup & Configurations** | 🟢 COMPLETED | Centralized configurations, datasets, and scoring formulas |
-| **Local Sandbox Training Engine** | 🟢 COMPLETED | Authentic Character-Level Bigram SGD backprop trainer in sandbox |
-| **Express Backend & Orchestrator API** | 🟢 COMPLETED | Express server with complete routes, process handlers, and tests |
-| **Gemini AI Hypotheses Director** | 🟢 COMPLETED | Server-side Gemini 3.5 Flash integrations with telemetry tracking |
-| **Design Documentation** | 🟢 COMPLETED | Master `Design.md` at project root following developer specs |
-| **Frontend UI (Fleet + Tree + Charts)** | 🟢 COMPLETED | Custom SVG branch connectors, Recharts Pareto frontier, and terminals |
-| **Interactive Playgrounds & Testers**| 🟢 COMPLETED | Interactive play-bench running live predictions on actual disk weights |
-| **Orchestrator Cognitive Tracker**   | 🟢 COMPLETED | Real-time grep-able console log terminal trace and mental template maps |
+| Local orchestrator | Complete | Owns run state, scheduling, logs, best model, lineage, and artifact manifests. |
+| Local fallback execution | Complete | Runs real CPU training code in child processes and writes artifacts under `runs/<runId>/<experimentId>/`. |
+| Artifact contract | Complete | UI and backend now use `executionMode`, `latestLog`, metrics, and artifact manifest fields. |
+| Gemini hypothesis generation | Complete with fallback | Uses Gemini 3.5 Flash when `GEMINI_API_KEY` is configured; otherwise uses static presets. |
+| Managed Agent integration | Partial | Implemented against confirmed `agents.create` and `interactions.create` API shape, but not marked complete until a real account provisions a remote sandbox and returns artifacts. |
+| UI redesign | Complete | Dashboard-first mission-control layout with fleet cards, side detail, results, and setup views. |
+| Documentation | Complete | README and design docs now describe real architecture, fallback behavior, and limitations. |
 
----
+## Verification
 
-## Detailed Task Checklist
+- [x] Dependencies installed with `npm install`.
+- [x] TypeScript checked with `npm run lint`.
+- [x] Production build passed with `npm run build`.
+- [x] Browser demo run verified.
 
-### 1. Configuration & Metadata
-- [x] Initialize and verify `/metadata.json` with descriptive name and required major capabilities.
-- [x] Create `/src/config.ts` containing the centralized model directories, models, and training hyperparameters.
-- [x] Define `.env.example` configurations.
+## Not Complete Yet
 
-### 2. Architecture Plan & Design Document
-- [x] Write detailed `/Design.md` clarifying module breakdown, JSON structures, function docstrings, and logger rules.
+Managed Agent execution is not claimed as complete until all of the following are observed in a live run:
+- a Managed Agent is provisioned,
+- experiment code runs in its remote sandbox,
+- artifacts are returned,
+- UI worker card shows `Managed Agent`.
 
-### 3. Backend Swarm Orchestration Engine
-- [x] Create server middleware, routes, and main initialization logic at `/server.ts`.
-- [x] Write the `/src/sandbox/runner.ts` executable node training loop script.
-- [x] Write the `/src/sandbox/orchestrator.ts` managing child process spawning of evaluations for agents.
-- [x] Integrate server-client communication for live state polling.
-
-### 4. Direct Gemini AI Implementations (Server-side)
-- [x] Implement smart hypotheses generation from previous experiment parent states.
-- [x] Implement Gemini generation for the Hugging Face `model_card.md` based on model lineage.
-- [x] Implement structured agent research notes generator.
-
-### 5. Frontend Visual Dashboard (Client-side Web App)
-- [x] Build `/src/components/FleetView.tsx` with live simulated computer logs, hypothesis notes, and animated cards.
-- [x] Build `/src/components/ExperimentTree.tsx` displaying the parent-child branches dynamically.
-- [x] Build `/src/components/FrontierPlot.tsx` showing bits-per-character loss vs parameter count.
-- [x] Build `/src/components/ModelInspector.tsx` with side-by-side terminal log Viewer and Code Diff viewer.
-- [x] Refactor `/src/App.tsx` as the core responsive multi-panel layout with tabbed navigation partitions.
-- [x] Implement runtime slider for dynamic 2-8 Managed Agents scheduling choices.
-- [x] Add an interactive beginner friendly Neural Net Primer glossary teaching key model training terms.
-- [x] Implement **Orchestrator Agent Cognitive Console** showing live backend traces, grep-able logs, and mutator structures.
-
+If any of those fail, the app must display `Local fallback`.
