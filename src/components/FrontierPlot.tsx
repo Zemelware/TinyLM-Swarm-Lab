@@ -1,7 +1,6 @@
 /**
  * @file FrontierPlot.tsx
- * @description Renders a 2D scatter and line plot using Recharts to present the "Pareto Frontier"
- * of model size (parameters) vs validation quality (bits-per-character loss).
+ * @description Renders a 2D scatter plot that explains model quality versus size.
  *
  * Use Cases:
  * 1. Track efficiency boundary: Identify the most parameter-efficient models found under constraints.
@@ -9,8 +8,8 @@
  */
 
 import React, { useMemo } from "react";
-import { ResponsiveContainer, ScatterChart, Scatter, XAxis, YAxis, ZAxis, Tooltip, Cell, Label, ReferenceLine } from "recharts";
-import { Award, Flame, Minimize2 } from "lucide-react";
+import { ResponsiveContainer, ScatterChart, Scatter, XAxis, YAxis, ZAxis, Tooltip, Cell, Label } from "recharts";
+import { Award, Info, Minimize2 } from "lucide-react";
 import { ExperimentNode, ChartPoint } from "../types.js";
 
 interface FrontierPlotProps {
@@ -93,7 +92,7 @@ export const FrontierPlot: React.FC<FrontierPlotProps> = ({
     return (
       <div className="bg-zinc-50 border border-zinc-200 border-dashed rounded-xl p-8 text-center text-zinc-400 font-sans">
         <Minimize2 size={32} className="mx-auto mb-3 text-zinc-300" />
-        Waiting for complete validation cycles. The Pareto metrics frontier will chart automatically.
+        Waiting for completed experiments. The efficiency map will appear after metrics are written.
       </div>
     );
   }
@@ -104,11 +103,11 @@ export const FrontierPlot: React.FC<FrontierPlotProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-zinc-900 tracking-tight flex items-center gap-2">
-            <Flame size={16} className="text-rose-500" />
-            Pareto Efficiency Frontier (Bytes vs Size)
+            <Info size={16} className="text-blue-600" />
+            Model Efficiency Map
           </h3>
           <p className="text-[11px] text-zinc-500">
-            Plots Entropy validation loss against physical weight parameter sizes. Bottom-Left is optimal.
+            Each dot is a completed experiment. Lower means better text prediction; farther left means a smaller model. The best trade-offs sit closest to the bottom-left.
           </p>
         </div>
         {latestBestNode && (
@@ -131,21 +130,21 @@ export const FrontierPlot: React.FC<FrontierPlotProps> = ({
             <XAxis 
               type="number" 
               dataKey="params" 
-              name="Weights Size" 
+              name="Model size" 
               tick={{ fontSize: 9, fill: "#71717a" }}
               stroke="#e4e4e7"
             >
-              <Label value="Model Parameters count" offset={-6} position="insideBottom" style={{ fontSize: 9, fill: "#71717a" }} />
+              <Label value="Smaller model ← parameter count → larger model" offset={-6} position="insideBottom" style={{ fontSize: 9, fill: "#71717a" }} />
             </XAxis>
             <YAxis 
               type="number" 
               dataKey="bitsPerCharacter" 
-              name="Validation Loss" 
+              name="Prediction loss" 
               domain={["auto", "auto"]}
               tick={{ fontSize: 9, fill: "#71717a" }}
               stroke="#e4e4e7"
             >
-              <Label value="Val Entropy (bits/char)" angle={-90} position="insideLeft" style={{ fontSize: 9, fill: "#71717a" }} />
+              <Label value="Better prediction ↑ lower loss" angle={-90} position="insideLeft" style={{ fontSize: 9, fill: "#71717a" }} />
             </YAxis>
             <ZAxis type="number" dataKey="score" range={[40, 160]} />
             <Tooltip 
@@ -157,13 +156,13 @@ export const FrontierPlot: React.FC<FrontierPlotProps> = ({
                     <div className="bg-zinc-950 text-white p-2.5 rounded-lg border border-zinc-800 shadow-xl text-[10px] font-sans">
                       <div className="font-semibold text-zinc-400 mb-0.5">{data.name}</div>
                       <div className="font-mono space-y-0.5">
-                        <div className="text-zinc-300">Size: <span className="text-white">{data.params} params</span></div>
-                        <div className="text-zinc-300">Loss: <span className="text-white">{data.bitsPerCharacter} bits/char</span></div>
-                        <div className="text-zinc-300-bold mt-1 text-emerald-400">Weighted Score: <span className="font-bold">{data.score}</span></div>
+                        <div className="text-zinc-300">Model size: <span className="text-white">{data.params} params</span></div>
+                        <div className="text-zinc-300">Prediction loss: <span className="text-white">{data.bitsPerCharacter} bits/char</span></div>
+                        <div className="mt-1 text-emerald-400">Overall score: <span className="font-bold">{data.score}</span></div>
                       </div>
                       {data.isFrontier && (
-                        <div className="bg-emerald-950/40 text-emerald-400 border border-emerald-800 rounded px-1.5 py-0.5 mt-1.5 text-center font-semibold uppercase text-[8px] tracking-wide animate-pulse">
-                          Pareto Optimal
+                        <div className="bg-emerald-950/40 text-emerald-400 border border-emerald-800 rounded px-1.5 py-0.5 mt-1.5 text-center font-semibold uppercase text-[8px] tracking-wide">
+                          Best trade-off
                         </div>
                       )}
                     </div>
@@ -202,16 +201,20 @@ export const FrontierPlot: React.FC<FrontierPlotProps> = ({
       <div className="flex items-center justify-center gap-4 text-[10px] font-sans text-zinc-500 pt-1">
         <div className="flex items-center gap-1.5">
           <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-emerald-700" />
-          <span>Lead Champion</span>
+          <span>Current best score</span>
         </div>
         <div className="flex items-center gap-1.5">
           <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-blue-700" />
-          <span>Pareto Frontier Node</span>
+          <span>Best trade-off</span>
         </div>
         <div className="flex items-center gap-1.5">
           <span className="w-2.5 h-2.5 rounded-full bg-zinc-400 border border-zinc-650" />
-          <span>Standard Candidate</span>
+          <span>Other experiment</span>
         </div>
+      </div>
+
+      <div className="rounded-lg border border-blue-100 bg-blue-50 p-3 text-[11px] leading-5 text-blue-950">
+        A best trade-off means no other completed model is both smaller and better. If a gray dot is above or to the right of a blue dot, it is usually less efficient.
       </div>
     </div>
   );

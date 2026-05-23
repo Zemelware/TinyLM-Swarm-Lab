@@ -16,7 +16,6 @@ import {
 
 import { CENTRAL_CONFIG } from "./config.js";
 import { ExecutionMode, ExperimentNode, SwarmRun } from "./types.js";
-import { ExperimentTree } from "./components/ExperimentTree.js";
 import { FleetView } from "./components/FleetView.js";
 import { FrontierPlot } from "./components/FrontierPlot.js";
 import { Playground } from "./components/Playground.js";
@@ -237,7 +236,7 @@ export default function App() {
                 </div>
               </section>
 
-              <section className="grid gap-5 2xl:grid-cols-[1.15fr_0.85fr]">
+              <section className="grid gap-5 2xl:grid-cols-[1fr_1fr]">
                 <div className="rounded-md border border-stone-300 bg-[#fbfaf6] p-4">
                   <div className="mb-4 flex items-center justify-between gap-3">
                     <div>
@@ -245,38 +244,19 @@ export default function App() {
                         <Activity size={20} />
                         Active Worker Fleet
                       </h2>
-                      <p className="mt-1 text-sm text-stone-600">One card per active worker. Baseline stays in the tree and results table.</p>
+                      <p className="mt-1 text-sm text-stone-600">One card per active worker. Baseline stays in the results table for comparison.</p>
                     </div>
                   </div>
                   <FleetView experiments={workerExperiments} selectedId={selectedNodeId} onSelectExperiment={setSelectedNodeId} />
                 </div>
 
-                <div className="space-y-5">
-                  <section className="rounded-md border border-stone-300 bg-white p-4">
-                    <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
-                      <GitFork size={18} />
-                      Experiment Tree
-                    </h2>
-                    {swarmState ? (
-                      <ExperimentTree
-                        experiments={swarmState.experiments}
-                        selectedId={selectedNodeId}
-                        onSelectNode={setSelectedNodeId}
-                        bestExperimentId={swarmState.bestExperimentId}
-                      />
-                    ) : (
-                      <Empty label="No run yet" />
-                    )}
-                  </section>
-
-                  <section className="rounded-md border border-stone-300 bg-white p-4">
-                    <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
-                      <ArrowDownRight size={18} />
-                      Pareto Frontier
-                    </h2>
-                    {swarmState ? <FrontierPlot experiments={experimentsList} bestExperimentId={swarmState.bestExperimentId} /> : <Empty label="Waiting for metrics" />}
-                  </section>
-                </div>
+                <section className="rounded-md border border-stone-300 bg-white p-4">
+                  <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
+                    <ArrowDownRight size={18} />
+                    Model Efficiency Map
+                  </h2>
+                  {swarmState ? <FrontierPlot experiments={experimentsList} bestExperimentId={swarmState.bestExperimentId} /> : <Empty label="Waiting for metrics" />}
+                </section>
               </section>
             </>
           )}
